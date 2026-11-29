@@ -339,6 +339,10 @@ class SocketManager {
             const userRoom = `user_${socket.userId}`;
             socket.join(userRoom);
 
+            // Tell the people they chat with that they are online again.
+            this.emitUserOnline(socket)
+                .catch(err => console.error('Error emitting user online:', err));
+
             // Auto-join user to all their active chat rooms for real-time messaging
             (async () => {
                 try {
@@ -1216,6 +1220,60 @@ class SocketManager {
             userId,
             timestamp: new Date(),
             lastSeenAt
+        });
+    }
+
+    /**
+     * Tells the people this user has one-to-one chats with that they are
+     * online (29 Nov 2026). Only "offline" was ever sent, so after a page
+     * reload or a dropped connection the others kept showing "last seen …"
+     * until they reopened the chat. Sent once, when the account's first
+     * connection opens, and only to whom the user's privacy settings allow,
+     * as for the status the apps fetch (messaging-privacy.middleware.js):
+     * their onlineStatus setting (everyone / followers / nobody), and nobody
+     * who hides their own online status sees others'.
+     */
+    async emitUserOnline(socket) {
+        const userId = socket.userId;
+        if (!this.io || !userId) return;
+        if (await this.hasOtherSockets(userId, socket.id)) return; // already online
+
+        const me = await User.findById(userId).select('messagingPrivacy').lean();
+        const setting = me?.messagingPrivacy?.onlineStatus || 'everyone';
+        if (setting === 'nobody') return;
+
+        const Chat = (await import('../models/chat.models.js')).default;
+        const chats = await Chat.find({ participants: userId, chatType: 'direct', status: 'active' })
+            .select('participants')
+            .sort({ updatedAt: -1 })
+            .limit(50)
+            .lean();
+        let viewerIds = [...new Set(chats
+            .flatMap(chat => (chat.participants || []).map(String))
+            .filter(id => id !== String(userId)))];
+        if (viewerIds.length === 0) return;
+
+        const hidingTheirOwn = await User.find({
+            _id: { $in: viewerIds },
+            'messagingPrivacy.onlineStatus': 'nobody'
+        }).select('_id').lean();
+        const hidden = new Set(hidingTheirOwn.map(u => String(u._id)));
+        viewerIds = viewerIds.filter(id => !hidden.has(id));
+
+        if (setting === 'followers') {
+            const Follower = (await import('../models/follower.models.js')).default;
+            const following = await Follower.find({ userId, followerId: { $in: viewerIds } })
+                .select('followerId')
+                .lean();
+            const allowed = new Set(following.map(f => String(f.followerId)));
+            viewerIds = viewerIds.filter(id => allowed.has(id));
+        }
+        if (viewerIds.length === 0) return;
+
+        this.io.to(viewerIds.map(id => `user_${id}`)).emit('user_status_changed', {
+            userId: String(userId),
+            status: 'online',
+            timestamp: new Date()
         });
     }
 

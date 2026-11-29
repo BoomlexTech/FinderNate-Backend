@@ -612,6 +612,18 @@ export const addMessage = asyncHandler(async (req, res) => {
     );
 });
 
+/**
+ * Messages [userId] has not seen yet: not in readBy, or in readBy while their
+ * deliveryStatus entry is not 'seen'. PATCH /read-all used to set readBy only,
+ * which left those messages grey for the sender for good (29 Nov 2026).
+ */
+const notSeenBy = (userId) => ({
+    $or: [
+        { readBy: { $ne: userId } },
+        { deliveryStatus: { $elemMatch: { userId, status: { $ne: 'seen' } } } }
+    ]
+});
+
 export const markMessagesRead = asyncHandler(async (req, res) => {
     const currentUserId = req.user._id;
     const { chatId } = req.params;
@@ -627,13 +639,14 @@ export const markMessagesRead = asyncHandler(async (req, res) => {
     }
 
     const currentTime = new Date();
+    const notSeenByMe = notSeenBy(currentUserId);
 
     if (messageIds && Array.isArray(messageIds)) {
         await Message.updateMany(
             {
                 _id: { $in: messageIds },
                 chatId,
-                readBy: { $ne: currentUserId }
+                ...notSeenByMe
             },
             {
                 $addToSet: { readBy: currentUserId },
@@ -650,7 +663,7 @@ export const markMessagesRead = asyncHandler(async (req, res) => {
         await Message.updateMany(
             {
                 chatId,
-                readBy: { $ne: currentUserId }
+                ...notSeenByMe
             },
             {
                 $addToSet: { readBy: currentUserId },
@@ -709,16 +722,36 @@ export const markChatAsRead = asyncHandler(async (req, res) => {
         throw new ApiError(404, 'Chat not found or access denied');
     }
 
+    // Reading the whole chat is "seen" for the senders too: this used to add
+    // the reader to readBy only, so their ticks stayed grey, and after that
+    // nothing could turn them blue (29 Nov 2026).
     const result = await Message.updateMany(
         {
             chatId,
-            readBy: { $ne: currentUserId },
-            isDeleted: { $ne: true }
+            isDeleted: { $ne: true },
+            ...notSeenBy(currentUserId)
         },
         {
-            $addToSet: { readBy: currentUserId }
+            $addToSet: { readBy: currentUserId },
+            $set: {
+                'deliveryStatus.$[elem].status': 'seen',
+                'deliveryStatus.$[elem].seenAt': new Date()
+            }
+        },
+        {
+            arrayFilters: [{ 'elem.userId': currentUserId }]
         }
     );
+
+    // The senders' apps and the website turn their ticks blue on this one.
+    safeEmitToChat(chatId, 'messages_read', {
+        chatId,
+        readBy: {
+            _id: currentUserId,
+            username: req.user.username,
+            fullName: req.user.fullName
+        }
+    });
 
     safeEmitToChat(chatId, 'chat_marked_as_read', {
         chatId,
