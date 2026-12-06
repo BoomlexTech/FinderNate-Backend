@@ -14,6 +14,7 @@ import { startEmailDigestJob } from './jobs/emailDigest.job.js';
 import { startChatExpiryJob } from './jobs/chatExpiry.job.js';
 import { startPhase4Jobs } from './jobs/phase4.job.js';
 import { startPhase5Jobs } from './jobs/phase5.job.js';
+import { startAppReleaseWatchJob } from './jobs/appReleaseWatch.job.js';
 import { startCreatorWorker } from './queues/creatorQueue.js';
 import { startLikeWorker } from './queues/likeQueue.js';
 // import { seedLikesToRedis } from './scripts/seedLikesToRedis.js';
@@ -95,6 +96,7 @@ connectDB()
             startChatExpiryJob();
             startPhase4Jobs();
             startPhase5Jobs();
+            startAppReleaseWatchJob();
             startCreatorWorker().catch((e) => console.error('[creator] worker did not start:', e?.message || e));
             startLikeWorker();
         });

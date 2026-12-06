@@ -73,7 +73,7 @@ export const collectUpdateTokens = async (version) => {
 };
 
 /** Sends the push. Never throws: a dead token must not fail the announcement. */
-const sendUpdatePush = async ({ version, notes }) => {
+export const sendUpdatePush = async ({ version, notes }) => {
     if (!admin.apps.length) return { sent: 0, phones: 0, pushConfigured: false };
 
     const targets = await collectUpdateTokens(version);
@@ -121,6 +121,7 @@ const sendUpdatePush = async ({ version, notes }) => {
 
 const publicRelease = (release) => (release ? {
     version: release.version,
+    source: release.source || 'admin',
     notes: release.notes || '',
     pushSent: release.pushSent || 0,
     announcedAt: release.announcedAt

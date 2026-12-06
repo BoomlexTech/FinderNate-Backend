@@ -18,6 +18,9 @@ const AppReleaseSchema = new mongoose.Schema({
     // without notifying anyone.
     pushSent: { type: Number, default: 0 },
     announcedAt: { type: Date, default: Date.now },
+    // 'play': found on the public Google Play page by jobs/appReleaseWatch.job.js
+    // (6 Dec 2026, no one has to announce it); 'admin': announced by hand.
+    source: { type: String, enum: ['admin', 'play'], default: 'admin' },
     announcedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin', default: null }
 }, { timestamps: true });
 

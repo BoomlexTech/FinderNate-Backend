@@ -54,3 +54,21 @@ export const updateNotificationText = (version, notes = '') => {
             : `Findernate ${version} is ready. Tap to update from Google Play.`
     };
 };
+
+/**
+ * The version Google Play shows to the public for the app, read from the
+ * app's store page (https://play.google.com/store/apps/details?id=...).
+ *
+ * The page carries the "Version" of the About section as [[["4.9.37"]]] in
+ * its embedded data. That is the Production version only: internal and
+ * closed testing never appear on the public page, and a version in Google's
+ * review does not either. Null unless exactly one such version is on the
+ * page, so a page Google changes shape of is ignored rather than misread.
+ */
+export const parsePlayListingVersion = (html) => {
+    const found = new Set();
+    for (const match of String(html || '').matchAll(/\[\[\["(\d+(?:\.\d+){1,3})"\]\]/g)) {
+        found.add(match[1]);
+    }
+    return found.size === 1 ? [...found][0] : null;
+};
