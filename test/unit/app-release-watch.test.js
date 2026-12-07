@@ -5,7 +5,7 @@ import { parsePlayListingVersion } from '../../src/utils/appVersion.utils.js';
 
 // 6 Dec 2026: "whenever a new update is on the Play Store, users should see it
 // automatically, without any admin announcement". The server reads the public
-// Play page every 6 hours and announces a newer version by itself.
+// Play page once a day and announces a newer version by itself.
 
 test('the version on the public Play page is read', () => {
     const page = '<script>AF_initDataCallback({data:[null,[[["4.9.37"]],null,"Varies"]]})</script>';
@@ -24,8 +24,8 @@ test('a page in another shape is ignored rather than misread', () => {
 
 const job = readFileSync(new URL('../../src/jobs/appReleaseWatch.job.js', import.meta.url), 'utf8');
 
-test('checked every 6 hours, and soon after a deploy', () => {
-    assert.match(job, /cron\.schedule\('0 \*\/6 \* \* \*', runOnce\)/);
+test('checked once a day (12:00 noon in India), and soon after a deploy', () => {
+    assert.match(job, /cron\.schedule\('0 12 \* \* \*', runOnce, \{ timezone: 'Asia\/Kolkata' \}\)/);
     assert.match(job, /setTimeout\(runOnce, 2 \* 60 \* 1000\)/);
 });
 

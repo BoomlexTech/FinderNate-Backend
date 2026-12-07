@@ -9,8 +9,9 @@ import { compareVersions, parsePlayListingVersion } from '../utils/appVersion.ut
  * "When a new version is on the Play Store, users see it automatically,
  * without anyone announcing it" (6 Dec 2026).
  *
- * Every 6 hours (the user's choice, 6 Dec 2026) this reads the app's
- * public Google Play page. When the
+ * Once a day, at 12:00 noon India time (the user's choice: every 30 minutes,
+ * then 6 hours, then 24 hours, 7 Dec 2026), and 2 minutes after the server
+ * starts, this reads the app's public Google Play page. When the
  * version there is newer than the newest one on record, it is recorded as a
  * release (source 'play') and the "Update available" push goes to every
  * Android phone on an older version, exactly as an admin announcement does
@@ -94,8 +95,8 @@ const runOnce = async () => {
 };
 
 export const startAppReleaseWatchJob = () => {
-    // Every 6 hours, and two minutes after start (a deploy should not wait
-    // hours to notice a version released meanwhile).
-    cron.schedule('0 */6 * * *', runOnce);
+    // Once a day at 12:00 noon India time, and two minutes after start: a
+    // deploy or restart picks a new version up at once.
+    cron.schedule('0 12 * * *', runOnce, { timezone: 'Asia/Kolkata' });
     setTimeout(runOnce, 2 * 60 * 1000).unref?.();
 };
