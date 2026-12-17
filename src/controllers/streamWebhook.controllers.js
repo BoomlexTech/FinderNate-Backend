@@ -1,15 +1,17 @@
+import mongoose from "mongoose";
 import Post from "../models/userPost.models.js";
 import MediaEdit from "../models/mediaEdit.models.js";
 import { settleEncodingEdit } from "../services/mediaRender.service.js";
+import {
+    STREAM_STATUS,
+    applyStreamStatus,
+    checkStreamVideo,
+    encodingVideoOf,
+} from "../services/streamEncoding.service.js";
+import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
-import {
-    isStreamEnabled,
-    getStreamVideo,
-    bestAvailableRendition,
-    streamVideoUrl,
-} from "../utils/bunny.js";
-import { invalidatePostCaches } from "./post/helpers.js";
+import { isStreamEnabled, streamGuidFromUrl } from "../utils/bunny.js";
 
 /**
  * Bunny Stream encoding webhook.
@@ -18,6 +20,11 @@ import { invalidatePostCaches } from "./post/helpers.js";
  * renditions take roughly 10-30s for a short clip. Media is written with
  * `processing: true` and this clears it, so the feeds can show the thumbnail
  * rather than a player that fails.
+ *
+ * This is the fast path, not the only one: if Bunny never calls (no webhook
+ * URL set on the library, or the call fails), the status endpoint below and
+ * the sweep in jobs/streamEncoding.job.js ask Bunny themselves. All three end
+ * in applyStreamStatus (services/streamEncoding.service.js).
  *
  * Bunny POSTs { VideoLibraryId, VideoGuid, Status }. The statuses that matter:
  *   4 = Finished        -> playable, clear the flag
@@ -43,22 +50,14 @@ export const handleStreamWebhook = asyncHandler(async (req, res) => {
     const status = Number(req.body?.Status);
     if (!guid) return respond("no VideoGuid");
 
-    const FINISHED = 4, ERROR = 5, UPLOAD_FAILED = 6;
+    const { FINISHED, ERROR, UPLOAD_FAILED } = STREAM_STATUS;
     if (![FINISHED, ERROR, UPLOAD_FAILED].includes(status)) {
         return respond(`status ${status} ignored`);
     }
 
-    // The GUID is the first path segment of the stored URL, so an anchored
-    // match on "/<guid>/" cannot collide with another video's id appearing
-    // elsewhere in the string. Escaped because a GUID from an untrusted body
-    // would otherwise be interpreted as a regex.
-    const safeGuid = String(guid).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const match = { "media.url": { $regex: `/${safeGuid}/` } };
-
-    // Ids are needed for cache invalidation — invalidatePostCaches keys several
-    // entries off the post id, so it cannot be called without one.
     // An editor result (vibe edit or duet) waiting for this video: finish it,
     // so the editor's preview can play it.
+    const safeGuid = String(guid).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const waitingEdits = await MediaEdit.find({
         status: 'processing',
         encodingSince: { $exists: true },
@@ -68,48 +67,71 @@ export const handleStreamWebhook = asyncHandler(async (req, res) => {
         await settleEncodingEdit(edit, { force: true }).catch(() => {});
     }
 
-    const affected = await Post.find(match).select('_id userId').lean();
-    if (affected.length === 0) return respond(waitingEdits.length ? `settled ${waitingEdits.length} edit(s)` : 'no matching post');
+    const { affected, modified } = await applyStreamStatus(String(guid), status);
+    if (affected === 0) return respond(waitingEdits.length ? `settled ${waitingEdits.length} edit(s)` : 'no matching post');
 
-    // Upload stored the 720p URL, but Bunny never upscales — a 360p source
-    // only ever produces a 360p MP4, and that stored URL would 404 forever.
-    // Encoding is finished now, so this is the first point the real ladder is
-    // known. Correct the URL and record the ladder for the clients.
-    const set = { "media.$[item].processing": false };
-    if (status === FINISHED) {
-        try {
-            const video = await getStreamVideo(guid);
-            const resolutions = video?.availableResolutions || '';
-            const best = bestAvailableRendition(resolutions);
-            if (best) {
-                set["media.$[item].url"] = streamVideoUrl(guid, best);
-                set["media.$[item].availableResolutions"] = resolutions;
+    return respond(`cleared ${modified}`);
+});
+
+/**
+ * GET /api/v1/posts/:postId/video-status
+ *
+ * Where a post's video stands, asked of Bunny itself rather than read from a
+ * flag that only the webhook used to clear. The apps poll this while they
+ * show "Processing your video", and swap to the player as soon as it says
+ * ready, the same moment the file starts to play on the profile.
+ *
+ * {
+ *   state:      'ready' | 'encoding' | 'failed' | 'unknown',
+ *   processing: still not playable,
+ *   progress:   Bunny's own encoding progress 0-100 while encoding, else null,
+ *   url, availableResolutions, thumbnailUrl   (the author only)
+ * }
+ *
+ * 'unknown' means Bunny could not be reached this time; ask again.
+ *
+ * The URL goes to the author only. They are the one the feeds show an
+ * encoding post to, and a post id alone must not hand anyone the video of a
+ * private account.
+ */
+export const getPostVideoStatus = asyncHandler(async (req, res) => {
+    const { postId } = req.params;
+    if (!mongoose.isValidObjectId(postId)) throw new ApiError(400, "Invalid post id");
+
+    const load = () => Post.findById(postId).select('userId media').lean();
+    let post = await load();
+    if (!post) throw new ApiError(404, "Post not found");
+
+    const isAuthor = Boolean(req.user?._id) && String(req.user._id) === String(post.userId);
+    const send = (body) => {
+        const video = (post.media || []).find((m) => m?.type === 'video');
+        const extra = isAuthor && video
+            ? {
+                url: video.url || null,
+                availableResolutions: video.availableResolutions || null,
+                thumbnailUrl: video.thumbnailUrl || null,
             }
-            // Bunny reports length in seconds once encoding finishes. This is
-            // the only reliable source for it — the upload call returns before
-            // anything has been probed — and Vibes eligibility is decided on
-            // it, so a video with no duration would otherwise be judged by a
-            // field nothing ever set.
-            if (Number.isFinite(video?.length) && video.length > 0) {
-                set["media.$[item].duration"] = video.length;
-            }
-        } catch {
-            // Leave the stored URL alone rather than guessing. Worst case it
-            // is the 720p one, which is right for any normal phone recording.
-        }
+            : {};
+        return res.status(200).json(new ApiResponse(200, { ...body, ...extra }, "ok"));
+    };
+
+    const encoding = encodingVideoOf(post);
+    if (!encoding) {
+        // Nothing waiting: either it has no video, the flag is already clear,
+        // or it is not a Stream video (those are playable at once).
+        return send({ state: 'ready', processing: false, progress: null });
     }
 
-    const result = await Post.updateMany(
-        match,
-        { $set: set },
-        { arrayFilters: [{ "item.url": { $regex: `/${safeGuid}/` } }] }
-    );
+    const guid = streamGuidFromUrl(encoding.url);
+    if (!guid || !isStreamEnabled()) {
+        return send({ state: 'unknown', processing: true, progress: null });
+    }
 
-    // The feeds cache post documents; without this the media stays
-    // "processing" for viewers until the cache expires on its own.
-    await Promise.allSettled(
-        affected.map((p) => invalidatePostCaches(p._id.toString(), p.userId?.toString()))
-    );
-
-    return respond(`cleared ${result.modifiedCount}`);
+    const outcome = await checkStreamVideo(guid);
+    if (outcome.state === 'ready' || outcome.state === 'failed') {
+        // applyStreamStatus has just switched the URL to the size Bunny made.
+        post = (await load()) || post;
+        return send({ state: outcome.state, processing: false, progress: outcome.state === 'ready' ? 100 : null });
+    }
+    return send({ state: outcome.state, processing: true, progress: outcome.progress });
 });

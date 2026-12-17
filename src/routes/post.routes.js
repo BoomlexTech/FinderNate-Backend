@@ -37,6 +37,7 @@ import { savePost, unsavePost, getSavedPosts, checkPostSaved } from "../controll
 import { reportContent, getReports, updateReportStatus } from "../controllers/report.controllers.js";
 import { trackPostInteraction, hidePost, batchTrackInteractions, getUserInteractionHistory } from "../controllers/postInteraction.controllers.js";
 import { getOnlineStoreProducts } from "../controllers/onlineStoreProducts.controllers.js";
+import { getPostVideoStatus } from "../controllers/streamWebhook.controllers.js";
 
 
 const router = Router();
@@ -169,6 +170,11 @@ router.route("/:postId/collab/decline").post(verifyJWT, declineCollab);
 router.route("/polls/batch").post(optionalVerifyJWT, getPollsBatch);
 router.route("/:postId/poll").get(optionalVerifyJWT, getPoll);
 router.route("/:postId/poll/vote").post(verifyJWT, votePoll);
+
+// Where a post's video stands on Bunny Stream. The apps poll this while they
+// show "Processing your video" and play the video as soon as it says ready.
+// Optional auth: the URL is only returned to the author (see the controller).
+router.route("/:postId/video-status").get(optionalVerifyJWT, getPostVideoStatus);
 
 // Online store — public, no auth required (must be before /:postId catch-all)
 router.route("/online-store/products").get(getOnlineStoreProducts);
