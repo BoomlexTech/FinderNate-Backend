@@ -1,4 +1,6 @@
 import { User } from '../models/user.models.js';
+import { getFollowingIdSet, getPendingFollowRequestIdSet } from './followEngagement.utils.js';
+import { markCollaboratorFollowState } from './collabFollow.rules.js';
 
 /**
  * Collab co-authors on post payloads (Phase 2 #50/#57).
@@ -7,6 +9,11 @@ import { User } from '../models/user.models.js';
  * user objects, so the clients can render "A and B". Pending and declined
  * invites never leave the server, except to the post owner, who gets
  * `pendingCollaborators` for the posts they own.
+ *
+ * With a [viewerId], each co-author also carries isFollowing /
+ * isFollowRequested for that viewer (their own Follow button, 18 Dec 2026).
+ * The home feed passes no viewer and marks them itself, with the sets it
+ * already holds.
  */
 export const acceptedCollaboratorIds = (post) => (post?.collaborators || [])
     .filter((c) => c && c.status === 'accepted' && c.userId)
@@ -42,6 +49,13 @@ export const attachCollaborators = async (posts, viewerId = null) => {
                 .map((c) => byId.get(String(c.userId?._id ?? c.userId)))
                 .filter(Boolean);
         }
+    }
+    if (viewerId && posts.some((post) => post?.collaborators?.length)) {
+        const [followingIds, requestedIds] = await Promise.all([
+            getFollowingIdSet(viewerId),
+            getPendingFollowRequestIdSet(viewerId),
+        ]);
+        markCollaboratorFollowState(posts, followingIds, requestedIds);
     }
     return posts;
 };

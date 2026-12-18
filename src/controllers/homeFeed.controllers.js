@@ -21,6 +21,7 @@ import { getFeedSignals, rankTimeExpression, excludedObjectIds } from '../utils/
 import { annotateSeen } from '../utils/seenFlags.utils.js';
 import { filterCommercialPosts } from '../utils/businessVisibility.utils.js';
 import { attachCollaborators } from '../utils/collab.utils.js';
+import { markCollaboratorFollowState } from '../utils/collabFollow.rules.js';
 import { isPlusActiveForUserId } from '../utils/plusBadge.js';
 import {
     feedBoostSlotCount,
@@ -146,6 +147,10 @@ export const getHomeFeed = asyncHandler(async (req, res) => {
                             isFollowRequested: !!authorId && requestedSet.has(authorId),
                         };
                     });
+
+                    // A collab co-author's Follow button is per viewer too: the
+                    // flags stored with the cached page are overwritten here.
+                    markCollaboratorFollowState(cached.data.feed, followingSet, requestedSet);
 
                     // Seen flags are per viewer and never cached (#33).
                     await annotateSeen(cached.data.feed, userId);
@@ -580,8 +585,10 @@ export const getHomeFeed = asyncHandler(async (req, res) => {
                 .map(post => ({ postId: post._id, authorId: feedPostAuthorId(post) })),
             userId
         );
-        // Collab co-authors (#50) and seen/fresh flags (#33).
+        // Collab co-authors (#50), each with the viewer's follow state for
+        // their own Follow button, and seen/fresh flags (#33).
         await attachCollaborators(feedData);
+        markCollaboratorFollowState(feedData, followingSet, requestedSet);
         await annotateSeen(feedData, userId);
 
         // Enrich posts with review/rating data

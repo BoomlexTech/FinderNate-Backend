@@ -232,6 +232,33 @@ const PROTECTED_PROFILE_FIELDS = [
     "uid"
 ];
 
+/**
+ * Drops every cached copy of a user after their profile was written: the auth
+ * cache behind req.user (10 minutes), the GET /users/profile snapshot (an
+ * hour) and their feed pages. With [nameOrPhotoChanged], the name and photo
+ * shown in the "liked by" lists are updated too.
+ *
+ * Every endpoint that writes a profile field must call this. The photo upload
+ * (POST /users/profile/upload-image) did not, and the old photo kept coming
+ * back from the cache.
+ */
+const forgetCachedProfile = async (userId, user, nameOrPhotoChanged) => {
+    const { invalidateAuthCache } = await import('../../middlewares/auth.middleware.js');
+    await invalidateAuthCache(userId);
+
+    const { UserCacheManager } = await import('../../utils/cache.utils.js');
+    await UserCacheManager.invalidateUserProfile(String(userId));
+
+    if (nameOrPhotoChanged && user) {
+        const { updateUserInLikedByHashes } = await import('../../utils/postEngagement.utils.js');
+        updateUserInLikedByHashes(userId, {
+            username: user.username,
+            fullName: user.fullName,
+            profileImageUrl: user.profileImageUrl,
+        }).catch(() => {});
+    }
+};
+
 const updateUserProfile = asyncHandler(async (req, res) => {
     for (const field of PROTECTED_PROFILE_FIELDS) {
         if (Object.prototype.hasOwnProperty.call(req.body, field)) {
@@ -281,20 +308,11 @@ const updateUserProfile = asyncHandler(async (req, res) => {
         { new: true, runValidators: true }
     ).select("-password -refreshToken -emailVerificationToken ");
 
-    const { invalidateAuthCache } = await import('../../middlewares/auth.middleware.js');
-    await invalidateAuthCache(req.user._id);
-
-    const { UserCacheManager } = await import('../../utils/cache.utils.js');
-    await UserCacheManager.invalidateUserProfile(req.user._id);
-
-    if (updates.username || updates.profileImageUrl || updates.fullName) {
-        const { updateUserInLikedByHashes } = await import('../../utils/postEngagement.utils.js');
-        updateUserInLikedByHashes(req.user._id, {
-            username: updatedUser.username,
-            fullName: updatedUser.fullName,
-            profileImageUrl: updatedUser.profileImageUrl,
-        }).catch(() => {});
-    }
+    await forgetCachedProfile(
+        req.user._id,
+        updatedUser,
+        Boolean(updates.username || updates.profileImageUrl || updates.fullName)
+    );
 
     return res
         .status(200)
@@ -318,6 +336,17 @@ const uploadProfileImage = asyncHandler(async (req, res) => {
         { profileImageUrl: uploadResult.secure_url },
         { new: true, runValidators: true }
     ).select("username fullName profileImageUrl");
+
+    if (!user) {
+        throw new ApiError(404, "User not found");
+    }
+
+    // The new photo was saved, but nothing here dropped the cached profile.
+    // GET /users/profile kept serving its hour-long snapshot with the OLD
+    // photo, so the app (which reads the profile again straight after the
+    // upload) and the website (after a reload) went back to the previous
+    // picture (client, 18 Dec 2026: "the new photo is not reflecting").
+    await forgetCachedProfile(userId, user, true);
 
     return res
         .status(200)
