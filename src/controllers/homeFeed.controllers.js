@@ -423,7 +423,9 @@ export const getHomeFeed = asyncHandler(async (req, res) => {
                 }
             },
             {
-                $unwind: '$userId'
+                // Kept (not dropped here) when the author no longer exists, so the
+                // page can be counted as selected; such posts are removed below.
+                $unwind: { path: '$userId', preserveNullAndEmptyArrays: true }
             },
             {
                 // Remove temporary fields used for filtering
@@ -487,7 +489,19 @@ export const getHomeFeed = asyncHandler(async (req, res) => {
 
         // Phase 4 (#74, #78, #80): commercial posts follow KYC and plan
         // rules; Premium businesses' posts come first.
-        const posts = await filterCommercialPosts(await Post.aggregate(aggregationPipeline), userId, { context: 'feed' });
+        const selectedPage = await Post.aggregate(aggregationPipeline);
+        // Whether another page exists is judged on the page as SELECTED, before
+        // posts are dropped from it (a deleted author, the commercial rules).
+        // The apps and the website read a page shorter than `limit` as the end
+        // of the feed, so a page that lost one post here used to end the feed
+        // for good: one account's home stopped after 9 posts with more behind
+        // them (21 Dec 2026). Sent as pagination.hasMore.
+        const hasMore = selectedPage.length === limit;
+        const posts = await filterCommercialPosts(
+            selectedPage.filter(post => post.userId && post.userId._id),
+            userId,
+            { context: 'feed' }
+        );
 
 
         if (posts.length === 0) {
@@ -497,7 +511,7 @@ export const getHomeFeed = asyncHandler(async (req, res) => {
 
             const emptyResponse = new ApiResponse(200, {
                 feed: [],
-                pagination: { page, limit, total: 0, totalPages: 0 }
+                pagination: { page, limit, total: 0, totalPages: 0, hasMore }
             }, "No posts found");
 
             // Cache empty response for shorter time
@@ -641,7 +655,8 @@ export const getHomeFeed = asyncHandler(async (req, res) => {
                 page,
                 limit,
                 total: totalCount,
-                totalPages: Math.ceil(totalCount / limit)
+                totalPages: Math.ceil(totalCount / limit),
+                hasMore
             }
         }, "Home feed generated successfully");
 
@@ -651,7 +666,7 @@ export const getHomeFeed = asyncHandler(async (req, res) => {
         const feedToCache = feedDataWithBadges.map(({ isLikedBy, isFollowing, isFollowRequested, isSeen, isFresh, ...rest }) => rest);
         const responseToCache = new ApiResponse(200, {
             feed: feedToCache,
-            pagination: { page, limit, total: totalCount, totalPages: Math.ceil(totalCount / limit) }
+            pagination: { page, limit, total: totalCount, totalPages: Math.ceil(totalCount / limit), hasMore }
         }, "Home feed generated successfully");
         await setCache(FEED_CACHE_KEY, responseToCache, RedisTTL.USER_FEED);
 
