@@ -379,6 +379,23 @@ export const feedbackRateLimit = rateLimit({
     store: new RedisStore({ prefix: "rl:feedback:", windowMs: 60 * 60 * 1000 })
 });
 
+// POST /client-errors (device audit, 21 Dec 2026): website error reports.
+// Public, so keyed by IP. A page reports at most a few errors and repeats are
+// grouped, so 30 per 10 minutes covers a real visitor (or a shared office
+// network) and stops one script from filling the collection. Traffic
+// shaping only: fails open.
+export const clientErrorRateLimit = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: (req) => req.method === "OPTIONS",
+    passOnStoreError: true,
+    // Dropped reports still get the same empty answer as kept ones.
+    handler: (req, res) => res.status(204).end(),
+    store: new RedisStore({ prefix: "rl:clienterr:", windowMs: 10 * 60 * 1000 })
+});
+
 // POST /subscription/google-play/sync. Unlike the other subscription routes it
 // makes a call to Google's Developer API on every request (one purchases.
 // subscriptionsv2.get), and that API has a quota the whole platform shares, so

@@ -263,6 +263,7 @@ import binRouter from "./routes/bin.routes.js";
 import draftRouter from "./routes/draft.routes.js";
 import { metaRouter, emailRouter } from "./routes/meta.routes.js";
 import e2eeRouter from "./routes/e2ee.routes.js";
+import clientErrorRouter from "./routes/clientError.routes.js";
 import gifRouter from "./routes/gif.routes.js";
 import { kycRouter, adsRouter, listingsRouter, platformPayRouter, growthRouter, seoRouter } from "./routes/phase4.routes.js";
 import { soundsRouter, editsRouter, enhanceRouter } from "./routes/phase5.routes.js";
@@ -296,6 +297,8 @@ app.use("/api/v1/orders", orderRouter);
 // Phase 2
 app.use("/api/v1/bin", binRouter);
 app.use("/api/v1/e2ee", e2eeRouter);
+// Website error reports (device audit, 21 Dec 2026).
+app.use("/api/v1/client-errors", clientErrorRouter);
 app.use("/api/v1/gifs", gifRouter);
 app.use("/api/v1/kyc", kycRouter);
 app.use("/api/v1/ads", adsRouter);
