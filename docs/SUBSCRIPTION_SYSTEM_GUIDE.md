@@ -21,7 +21,7 @@
 > `RAZORPAY_*` / `PHONEPE_*` environment variables are not read by anything.
 
 The subscription system enables users to upgrade from free tier to paid plans (Small Business ₹19/mo, Corporate ₹999/mo) with:
-- Cashfree payment integration (website) and Google Play Billing (Android app)
+- Cashfree payment integration (website), Google Play Billing (Android app) and Apple In-App Purchase (iPhone app, see `APPLE_IN_APP_PURCHASE_SETUP.md`)
 - Automatic subscription expiry handling
 - Webhook support for payment notifications
 - Comprehensive logging and monitoring
@@ -37,7 +37,7 @@ The subscription system enables users to upgrade from free tier to paid plans (S
 - **Subscription Management**: Create, upgrade, and expire subscriptions
 - **Business Profile Sync**: Auto-sync subscription status with business profiles
 - **Calling Features**: Audio/video calls restricted to paid users (both Small Business and Corporate)
-- **Renewal by channel**: Google Play subscriptions (Android app) renew automatically every month until cancelled in Google Play. Cashfree (website) purchases cover one month and do not renew automatically; a new order is needed to extend. When a plan ends the account returns to Free and paid-only features stop; content is not deleted.
+- **Renewal by channel**: Google Play subscriptions (Android app) renew automatically every month until cancelled in Google Play, and App Store subscriptions (iPhone app) until cancelled in the Apple Account's subscriptions. Cashfree (website) purchases cover one month and do not renew automatically; a new order is needed to extend. When a plan ends the account returns to Free and paid-only features stop; content is not deleted.
 
 ### ✅ Production-Ready Features
 - **Webhook Handler**: Processes Cashfree payment events asynchronously

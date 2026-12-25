@@ -10,3 +10,6 @@ export const milestonesToAnnounce = (views, thresholds, alreadyAnnounced = []) =
 
 export const milestoneMessage = (threshold) =>
     `Your listing reached ${threshold} views. It's gaining attention, consider boosting it`;
+
+/** The same for an iPhone's banner, which must not advertise a boost (see notifyActivity). */
+export const milestoneIphoneMessage = (threshold) => `Your listing reached ${threshold} views.`;

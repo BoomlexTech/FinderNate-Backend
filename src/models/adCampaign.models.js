@@ -42,6 +42,9 @@ const adCampaignSchema = new mongoose.Schema({
     endAt: Date,
     paidAt: Date,
     purchaseId: { type: mongoose.Schema.Types.ObjectId, ref: 'PlatformPurchase' },
+    // Paid in Apple's test environment (TestFlight, App Review), where nobody pays.
+    // Only its owner is shown such an ad.
+    isTest: Boolean,
     rejectionReason: String,
     stats: {
         impressions: { type: Number, default: 0 },

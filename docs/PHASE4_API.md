@@ -55,10 +55,12 @@ Only the result, the name on record and the last 4 digits of an Aadhaar number a
 
 | Method and path | Notes |
 |---|---|
-| `GET /platform-payments/config` | Returns the prices and Play product ids. `iosPurchases: false`. |
+| `GET /platform-payments/config` | Returns the prices, `playProducts` and `appleProducts` (`{ plans: { basic, small_business, corporate }, re_kyc, listing_30, listing_60, plus, ad: { 1, 3, 7, 15, 30 } }`). `iosPurchases` is true only when Apple is set up on the server **and** the admin setting `IOS_PURCHASES_ENABLED` is true. |
 | `POST /platform-payments/:kind/checkout` `{ refId? }` | Website (Cashfree). Returns `{ paymentSessionId, checkoutUrl, cashfreeMode, total }`. The return URL is `/payments/platform/return?orderId=`. |
-| `POST /platform-payments/verify` `{ cashfreeOrderId }` | Settles the payment and fulfils it. A webhook (`/platform-payments/webhook`) and a 10-minute job also settle missed payments. |
-| `POST /platform-payments/:kind/play` `{ refId?, productId, purchaseToken }` | Android (Google Play one-time products). Verified with Play, fulfilled, then consumed. |
+| `POST /platform-payments/verify` `{ cashfreeOrderId }` | Settles the payment and fulfils it. A webhook (`/platform-payments/webhook`) and a 10-minute job also settle missed payments, and give what was paid for but could not be given (on every platform). `paid: true` means that it has been given. 503 with `errors.errorCode` `NOT_GIVEN_YET`: the money has arrived and the item has not been given yet, ask again. |
+| `POST /platform-payments/:kind/play` `{ refId?, productId, purchaseToken }` | Android (Google Play one-time products). Verified with Play, fulfilled, then consumed. The product has to be the one for that number of days. Posted again, it answers `{ paid, refId }` with the ad or listing it paid for the first time. |
+| `POST /platform-payments/:kind/apple/precheck` `{ refId? }` | iPhone, right before Apple's payment sheet opens. Always 200: `{ allowed, message, productId }`. |
+| `POST /platform-payments/:kind/apple` `{ refId?, signedTransaction }` | iPhone (Apple In-App Purchase). Verified, read again from Apple, fulfilled once. `{ paid: true, kind, refId }`, also for the same transaction again. Without `refId` the caller's oldest unpaid ad or listing of that length is used. 409: paid but not usable yet, keep the purchase open. See `APPLE_IN_APP_PURCHASE_SETUP.md`. |
 | `GET /platform-payments/mine` | The user's receipts. |
 
 **What fulfilment does**
@@ -66,6 +68,10 @@ Only the result, the name on record and the last 4 digits of an Aadhaar number a
 - **Listing:** live for 30 or 60 days.
 - **Re-KYC:** the details are unlocked.
 - **Plus:** 30 days without ads.
+
+**What was really paid.** `GET /ads/mine`, `GET /ads/:id`, `GET /admin/ads` and `GET /listings/mine` carry `payment` on every ad or listing: `{ provider, total, currency }` (`provider` is `cashfree`, `google_play` or `app_store`), or `null` while it is unpaid. The `total` of the ad itself is our quote in rupees; through the App Store Apple charges its own price, in the buyer's currency.
+
+**Refunds by Apple** (they arrive at `POST /subscription/apple/notification`): the purchase becomes `refunded` and what it gave is taken back once. A running ad or listing stops, and Plus loses 30 days. If Apple reverses the refund, the time that was left is given back.
 
 **Default Play product ids** (override with the `PLAY_PRODUCT_IDS` setting):
 - `re_kyc_fee`
@@ -79,8 +85,8 @@ Only the result, the name on record and the last 4 digits of an Aadhaar number a
 |---|---|
 | `GET /ads/config` | `{ enabled, dailyFee, minDays, maxDays, feedInterval, frequencyCap, gstPercent, types, playProducts }` |
 | `POST /ads` | `{ type: contact\|app\|website, postId? \| creative: { headline, body, mediaUrl, mediaType }, cta: { label, whatsapp, phone, url, playStoreUrl, appStoreUrl }, days, startAt? }`. Creates a draft with its price. |
-| `GET /ads/mine`, `GET /ads/:id`, `DELETE /ads/:id` | The dashboard. Each ad has its status, start and end dates, `stats { impressions, clicks, ctr, daily }`, and its payment. Only an unpaid draft can be cancelled. |
-| `GET /ads/serve?count=` | Optional sign-in. Returns `{ ads, interval, adFree }`. Rotation is fair (fewest impressions first), each ad is shown at most `AD_FREQUENCY_CAP` times per person per day, and subscribers get none (#77). |
+| `GET /ads/mine`, `GET /ads/:id`, `DELETE /ads/:id` | The dashboard. Each ad has its status, start and end dates, `stats { impressions, clicks, ctr, daily }`, and its payment. Only an unpaid draft can be cancelled, and not while a payment for it is being confirmed (409). |
+| `GET /ads/serve?count=` | Optional sign-in. Returns `{ ads, interval, adFree }`. Rotation is fair (fewest impressions first), each ad is shown at most `AD_FREQUENCY_CAP` times per person per day, and subscribers get none (#77). An ad paid in Apple's test environment (TestFlight, App Review) is served to its owner only. |
 | `POST /ads/:id/impression`, `POST /ads/:id/click` | Counters. Clicks count once per person per day. |
 
 **Statuses:** draft → awaiting_payment → scheduled → running → completed, plus cancelled and rejected. A 5-minute job moves ads between statuses and notifies the advertiser when an ad ends.
@@ -147,6 +153,7 @@ Approving a business through the old `verifyBusinessAccount` also sets its KYC t
 | `PLUS_PLAN_PRICE`, `PLUS_PLAN_INCLUDES_CALLING` | not set (off), false | #77 (Q12) |
 | `BUSINESS_VIEW_INSTANT_LIMIT` | 3 | #75 |
 | `PLAY_PRODUCT_IDS` | see above | Android products |
+| `IOS_PURCHASES_ENABLED` | false | Everything sold in the iPhone app. Read `APPLE_IN_APP_PURCHASE_SETUP.md` before switching it on |
 
 ## Environment
 

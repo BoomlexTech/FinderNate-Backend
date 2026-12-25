@@ -13,6 +13,9 @@ export const SETTING_KEYS = {
     PLUS_PLAN_PRICE: 'PLUS_PLAN_PRICE', // ₹ before GST, plan for regular users (#77)
     AD_DAILY_FEE: 'AD_DAILY_FEE',       // ₹ per day before GST (#29)
     ADS_ENABLED: 'ADS_ENABLED',         // true / false
+    // Everything sold in the iPhone app through Apple. Off hides all of it there.
+    // Before switching it on, see APPLE_IN_APP_PURCHASE_SETUP.md.
+    IOS_PURCHASES_ENABLED: 'IOS_PURCHASES_ENABLED', // true / false
     // Lock "End-to-end encrypted" shown in one-to-one chats (client item #14).
     E2EE_INDICATOR: 'E2EE_INDICATOR',   // false hides it; it only ever shows in a chat that really is encrypted
     // The check on text other people can read (utils/contentFilter.utils.js).
@@ -37,6 +40,7 @@ export const SETTING_KEY_TYPES = {
     PLUS_PLAN_PRICE: 'number',
     AD_DAILY_FEE: 'number',
     ADS_ENABLED: 'boolean',
+    IOS_PURCHASES_ENABLED: 'boolean',
     E2EE_INDICATOR: 'boolean',
     CONTENT_FILTER_ENABLED: 'boolean',
     CONTENT_FILTER_EXTRA_WORDS: 'string[]',
@@ -54,3 +58,6 @@ export const LISTS_THAT_MAY_BE_EMPTY = Object.freeze(['CONTENT_FILTER_EXTRA_WORD
  */
 export const DEFAULT_LISTING_FEES = Object.freeze({ 30: 99, 60: 149 });
 export const DEFAULT_E2EE_INDICATOR = true;
+// Off until the products exist in App Store Connect and somebody has bought each
+// one in TestFlight: a Subscribe button that cannot work gets the app rejected.
+export const DEFAULT_IOS_PURCHASES = false;

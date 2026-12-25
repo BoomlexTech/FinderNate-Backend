@@ -12,6 +12,11 @@ import { deliverPush } from '../services/pushDelivery.service.js';
  * milestones). The push is detached: it must never slow down or fail the
  * action that caused it.
  *
+ * `push.iphoneBody` is what an iPhone's own banner says instead of the message. A
+ * notice that asks somebody to boost, pay or renew needs one: there it may only say
+ * what has happened, because the app may not be selling that (iosPurchasesOn) and iOS
+ * draws the banner before the app can leave the sentence out.
+ *
  * Returns the Notification, or null when there is nothing to send (no
  * recipient, or someone acting on their own content).
  */
@@ -56,6 +61,7 @@ export const notifyActivity = async ({
         await deliverPush(recipientId, {
             title: push.title || 'Findernate',
             body: push.body || (senderId ? `${name} ${message}` : message),
+            iphoneBody: push.iphoneBody,
             type,
             data: {
                 ...(senderId ? { senderId: String(senderId), senderName: name, senderAvatar: avatar } : {}),

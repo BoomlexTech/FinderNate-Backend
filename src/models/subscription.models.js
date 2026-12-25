@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { SUBSCRIPTION_SOURCES } from '../constants/subscriptionSources.js';
 
 const SubscriptionSchema = new mongoose.Schema({
     userId: {
@@ -61,14 +62,17 @@ const SubscriptionSchema = new mongoose.Schema({
      * only tells us afterwards, via a Real-time Developer Notification — so a
      * google_play subscription must NOT be expired locally by the nightly job
      * just because endDate passed; Play may simply be in its grace period and
-     * about to notify us. See jobs/subscriptionExpiry.job.js.
+     * about to notify us. See jobs/subscriptionExpiry.job.js. The App Store works
+     * the same way: it renews by itself and tells us through App Store Server
+     * Notifications, so everything said about google_play here holds for
+     * app_store too.
      *
      * Legacy rows predate the field and are Cashfree by definition; the default
      * reflects that rather than leaving them undefined.
      */
     source: {
         type: String,
-        enum: ['cashfree', 'google_play'],
+        enum: [...SUBSCRIPTION_SOURCES],
         default: 'cashfree',
         index: true
     },
@@ -111,10 +115,74 @@ const SubscriptionSchema = new mongoose.Schema({
         index: true
     },
     /**
+     * Apple's `originalTransactionId`: the name of the user's App Store
+     * subscription, and what every later question to Apple is asked with.
+     *
+     * Unlike Play's token it never changes. Renewals, upgrades, downgrades and
+     * coming back after a lapse all keep it, so there is no chain to follow and no
+     * list of retired ids: a row that holds the id is the row to update. What
+     * does change with every period is the transaction id, which is `paymentId`.
+     *
+     * Set only while the plan is an App Store plan. Buying on the website or in
+     * Google Play clears it, so a late notification about the old subscription
+     * no longer finds this row.
+     *
+     * Never sent to clients (toPublicSubscription).
+     */
+    appleOriginalTransactionId: {
+        type: String,
+        default: null,
+        index: true,
+        sparse: true
+    },
+    /** The App Store product of the current period, e.g. 'com.findernate.app.plan.pro'. */
+    appleProductId: {
+        type: String,
+        default: null
+    },
+    /**
+     * Where the App Store purchase was made. 'Sandbox' is TestFlight and App
+     * Review, where nobody pays: it is what keeps test money out of the revenue
+     * figures, and it decides which of Apple's two servers is asked. 'Xcode' and
+     * 'LocalTesting' can only appear on a developer's own machine.
+     */
+    appleEnvironment: {
+        type: String,
+        enum: ['Production', 'Sandbox', 'Xcode', 'LocalTesting', null],
+        default: null
+    },
+    /**
+     * When we asked Apple for the answer that this row shows.
+     *
+     * Requests about one subscription overlap (Apple sends several notifications
+     * at once, and the app asks too), and the one that asked first can be the last
+     * to write. Nothing in Apple's answer says which of two is the older one while
+     * the receipt is the same, so this does. Written with every change that comes
+     * from Apple, and part of the condition of the next one.
+     */
+    appleAskedAt: {
+        type: Date,
+        default: null
+    },
+    /**
+     * Time on a WEBSITE plan that an App Store payment paid for. Buying a month on
+     * the website while a cancelled App Store plan of the same tier still runs adds
+     * the month to the end of it, so the row then stands on two payments. If Apple
+     * refunds its one, the unused part of that time has to come off again:
+     *   receipt  Apple's transaction id of the period that was carried over
+     *   until    when that period would have ended
+     *   takenMs  what a refund took off, so that a reversed one can put it back
+     */
+    appleCarriedOver: {
+        type: new mongoose.Schema({ receipt: String, until: Date, takenMs: Number }, { _id: false }),
+        default: undefined
+    },
+    /**
      * A plan change Play has already scheduled but that has not happened yet: the
      * user asked to downgrade (Corporate -> Small Business) and keeps the plan
      * they paid for until the period ends. Read from the purchase's
-     * lineItems[0].deferredItemReplacement. `plan` stays the CURRENT plan until
+     * lineItems[0].deferredItemReplacement (App Store: `autoRenewProductId` in the
+     * renewal info). `plan` stays the CURRENT plan until
      * the switch actually happens, so every entitlement check stays correct.
      * Cleared by any activation (the switch happened, or the user changed their
      * mind) and by a deactivation.

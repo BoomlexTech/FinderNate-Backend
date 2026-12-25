@@ -49,6 +49,17 @@ export const grantPlusTick = (userId) =>
     );
 
 /**
+ * Take the stored tick away as soon as Plus is over, for one user. The hourly job
+ * below would do it too; a refund should not leave it standing until then. Does
+ * nothing while Plus still runs, or for a tick an admin granted.
+ */
+export const dropPlusTickIfOver = (userId, now = new Date()) =>
+    User.updateOne(
+        { _id: userId, blueTickFromPlus: true, $or: [{ plusUntil: null }, { plusUntil: { $lte: now } }] },
+        { $set: { isBlueTickVerified: false, blueTickFromPlus: false } }
+    );
+
+/**
  * Bring the stored flag in line with who has Plus right now. Lists that read
  * the stored flag directly (search, payment pages) follow from this. Run by
  * the Plus job; safe to run at any time and as often as wanted.

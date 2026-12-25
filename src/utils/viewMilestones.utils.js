@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import Post from '../models/userPost.models.js';
 import { notifyActivity } from './activityNotify.utils.js';
 import { getSettingValue } from './appSettings.utils.js';
-import { milestonesToAnnounce, milestoneMessage } from './viewMilestones.rules.js';
+import { milestonesToAnnounce, milestoneIphoneMessage, milestoneMessage } from './viewMilestones.rules.js';
 
 export { milestonesToAnnounce, milestoneMessage };
 
@@ -51,7 +51,11 @@ export const recordUniqueViews = async (postIds, viewerId) => {
                     message: milestoneMessage(threshold),
                     postId: post._id,
                     data: { views: threshold },
-                    push: { title: `${threshold} views on your listing`, url: `/boosts?postId=${post._id}` },
+                    push: {
+                        title: `${threshold} views on your listing`,
+                        iphoneBody: milestoneIphoneMessage(threshold),
+                        url: `/boosts?postId=${post._id}`,
+                    },
                 });
             }
         }

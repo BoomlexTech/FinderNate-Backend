@@ -7,7 +7,7 @@ import { validateSettingValue } from '../../src/controllers/admin/settings.helpe
 // fees (client item #21) and other prices could not be set from admin.
 
 test('settings: prices and switches the code reads can be saved from admin', () => {
-    for (const key of ['LISTING_FEE_30', 'LISTING_FEE_60', 'PLUS_PLAN_PRICE', 'AD_DAILY_FEE', 'ADS_ENABLED', 'E2EE_INDICATOR']) {
+    for (const key of ['LISTING_FEE_30', 'LISTING_FEE_60', 'PLUS_PLAN_PRICE', 'AD_DAILY_FEE', 'ADS_ENABLED', 'E2EE_INDICATOR', 'IOS_PURCHASES_ENABLED']) {
         assert.ok(ALLOWED_SETTING_KEYS.includes(key), key);
     }
 });

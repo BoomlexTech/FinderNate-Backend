@@ -10,7 +10,7 @@ import { getSettingValue } from '../utils/appSettings.utils.js';
 import { redisClient } from '../config/redis.config.js';
 import { notifyActivity } from '../utils/activityNotify.utils.js';
 import { AD_TYPES, adPrice, adStatusAt, istDay, pickAds, validateAdCta } from '../utils/phase4.rules.js';
-import { gstPercent, playProducts } from './platformPayments.controllers.js';
+import { gstPercent, isPaymentUnderWay, playProducts, withPayments } from './platformPayments.controllers.js';
 import { withProtocol } from '../utils/socialLinks.utils.js';
 import { assertTextAllowed } from '../utils/contentFilter.utils.js';
 
@@ -110,23 +110,26 @@ const shape = (ad) => {
 /** GET /ads/mine */
 export const myAds = asyncHandler(async (req, res) => {
     const ads = await AdCampaign.find({ userId: req.user._id }).sort({ createdAt: -1 }).limit(100).populate('postId', 'caption media contentType');
-    return res.status(200).json(new ApiResponse(200, { ads: ads.map(shape) }, 'OK'));
+    return res.status(200).json(new ApiResponse(200, { ads: await withPayments(ads.map(shape)) }, 'OK'));
 });
 
 /** GET /ads/:id */
 export const getAd = asyncHandler(async (req, res) => {
     const ad = await AdCampaign.findOne({ _id: req.params.id, userId: req.user._id }).populate('postId', 'caption media contentType');
     if (!ad) throw new ApiError(404, 'Ad not found');
-    return res.status(200).json(new ApiResponse(200, shape(ad), 'OK'));
+    const [shown] = await withPayments([shape(ad)]);
+    return res.status(200).json(new ApiResponse(200, shown, 'OK'));
 });
 
 /** DELETE /ads/:id — cancel a draft (paid ads are cancelled by support, with a refund). */
 export const cancelAd = asyncHandler(async (req, res) => {
     const ad = await AdCampaign.findOne({ _id: req.params.id, userId: req.user._id });
     if (!ad) throw new ApiError(404, 'Ad not found');
-    if (!['draft', 'awaiting_payment'].includes(ad.status)) throw new ApiError(409, 'A paid ad can only be cancelled by support. Contact us for a refund.');
-    ad.status = 'cancelled';
-    await ad.save();
+    if (await isPaymentUnderWay(ad._id)) throw new ApiError(409, 'Your payment for this ad is still being confirmed, so it cannot be cancelled.');
+    // Only while it is unpaid: the payment may arrive at this very moment.
+    const unpaid = { $in: ['draft', 'awaiting_payment'] };
+    const { matchedCount } = await AdCampaign.updateOne({ _id: ad._id, status: unpaid }, { $set: { status: 'cancelled' } });
+    if (!matchedCount) throw new ApiError(409, 'A paid ad can only be cancelled by support. Contact us for a refund.');
     return res.status(200).json(new ApiResponse(200, { cancelled: true }, 'Ad cancelled'));
 });
 
@@ -152,7 +155,12 @@ export const serveAds = asyncHandler(async (req, res) => {
         return res.status(200).json(new ApiResponse(200, { ads: [], interval: s.feedInterval, adFree: true }, 'OK'));
     }
     const now = new Date();
-    const running = await AdCampaign.find({ status: { $in: ['running', 'scheduled'] }, startAt: { $lte: now }, endAt: { $gt: now }, ...(userId ? { userId: { $ne: userId } } : {}) })
+    // Nobody sees their own ads. A test ad is the other way round: whoever tests it can
+    // see that it runs, and nobody else gets an ad that nobody has paid for.
+    const forViewer = userId
+        ? { $or: [{ isTest: { $ne: true }, userId: { $ne: userId } }, { isTest: true, userId }] }
+        : { isTest: { $ne: true } };
+    const running = await AdCampaign.find({ status: { $in: ['running', 'scheduled'] }, startAt: { $lte: now }, endAt: { $gt: now }, ...forViewer })
         .populate('postId', 'caption media contentType customization userId')
         .populate('userId', 'username fullName profileImageUrl')
         .lean();
@@ -236,16 +244,24 @@ export const runAdLifecycle = async () => {
 export const adminListAds = asyncHandler(async (req, res) => {
     const filter = req.query.status ? { status: String(req.query.status) } : {};
     const ads = await AdCampaign.find(filter).sort({ createdAt: -1 }).limit(200).populate('userId', 'username fullName').lean();
-    return res.status(200).json(new ApiResponse(200, { ads: ads.map(shape) }, 'OK'));
+    return res.status(200).json(new ApiResponse(200, { ads: await withPayments(ads.map(shape)) }, 'OK'));
 });
 
-/** POST /admin/ads/:id/reject  { reason } — stops an ad (refund handled by support). */
+/**
+ * POST /admin/ads/:id/reject  { reason } — stops an ad. A refund is handled by support,
+ * except for money that Apple took: only Apple can give that back, and only when the
+ * buyer asks for it.
+ */
 export const adminRejectAd = asyncHandler(async (req, res) => {
     const ad = await AdCampaign.findById(req.params.id);
     if (!ad) throw new ApiError(404, 'Ad not found');
     ad.status = 'rejected';
     ad.rejectionReason = String(req.body?.reason || 'Does not follow the ad policy').slice(0, 300);
     await ad.save();
-    await notifyActivity({ recipientId: ad.userId, type: 'ad', message: `Your ad was stopped: ${ad.rejectionReason}. Support will contact you about a refund.`, data: { adId: String(ad._id) } });
+    const [{ payment }] = await withPayments([ad.toObject()]);
+    const refund = payment?.provider === 'app_store'
+        ? 'You paid through the App Store. To ask for your money back, go to reportaproblem.apple.com.'
+        : 'Support will contact you about a refund.';
+    await notifyActivity({ recipientId: ad.userId, type: 'ad', message: `Your ad was stopped: ${ad.rejectionReason}. ${refund}`, data: { adId: String(ad._id) } });
     return res.status(200).json(new ApiResponse(200, { status: ad.status }, 'Ad stopped'));
 });

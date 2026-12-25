@@ -26,18 +26,31 @@ import { PAID_TIERS, tierHasCalling } from '../../utils/planLimits.js';
 import {
     addOneMonth,
     findRedemption,
+    isPossiblyBillingAppleSubscription,
     isPossiblyBillingPlaySubscription,
+    isRenewingAppleSubscription,
     isRenewingPlaySubscription,
+    periodEnd,
     persistActivation,
     planChangeMessage,
     toPublicSubscription
 } from './activation.js';
 import { playRowStillRenews } from './googlePlay.js';
+import { appleRowStillRenews, appleStillTrying } from './appStoreStatus.js';
 import { publicApiUrl } from '../../utils/publicUrls.js';
 
 // Which plan a Cashfree order was actually for. Derived from the order note we
 // set at creation time — never from the client.
 const resolvePlanFromCashfreeOrder = (cfOrder) => planFromOrderNote(cfOrder?.order_note);
+
+/**
+ * The App Store time that a website month is added to (appleCarriedOver in the model),
+ * for the day Apple refunds it. A second website month keeps the note of the first.
+ */
+const carriedOver = (subscription, until) => {
+    if (subscription.source === 'app_store') return { receipt: subscription.paymentId, until };
+    return subscription.appleCarriedOver?.toObject?.() || subscription.appleCarriedOver;
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Single activation path, shared by the success-page verify call and the S2S
@@ -108,13 +121,16 @@ const activateSubscriptionForOrder = async ({ cfOrder, cfPaymentId, expectedUser
 
     // ── Extend, never replace ─────────────────────────────────────────────────
     // Renewing early used to reset endDate to now + 1 month, deleting the days
-    // the user had already paid for.
+    // the user had already paid for. The month goes onto the end of the plan they are
+    // ON: after Apple has charged for a lower plan a few hours early, the row already
+    // runs to the end of that one, and nobody has paid for a second month of this one.
     const now = new Date();
+    const runsUntil = subscription ? periodEnd(subscription) : null;
     const stillRunningSamePlan =
         subscription &&
         subscription.plan === plan &&
         subscription.status === 'active' &&
-        subscription.endDate > now;
+        runsUntil > now;
 
     // create-order refuses to sell on top of a Play plan that will renew, but the
     // money may already be on its way (an order opened before the Play purchase,
@@ -128,14 +144,22 @@ const activateSubscriptionForOrder = async ({ cfOrder, cfPaymentId, expectedUser
             'Play will keep billing until the user cancels it in Google Play'
         );
     }
+    // The same with an App Store plan: we cannot cancel it from here either.
+    if (isRenewingAppleSubscription(subscription, now)) {
+        console.warn(
+            `⚠️ Cashfree payment ${cfPaymentId} activated over a renewing App Store plan for user ${user._id}; ` +
+            'Apple will keep billing until the user cancels it in their Apple subscriptions'
+        );
+    }
 
     const { subscription: saved, business, previousEntitledPlan } = await persistActivation({
         user,
         plan,
         startDate: stillRunningSamePlan ? (subscription.startDate || now) : now,
-        endDate: addOneMonth(stillRunningSamePlan ? subscription.endDate : now),
+        endDate: addOneMonth(stillRunningSamePlan ? runsUntil : now),
         paymentId: cfPaymentId,
         source: 'cashfree',
+        appleCarriedOver: stillRunningSamePlan ? carriedOver(subscription, runsUntil) : undefined,
         // A website payment buys one month and has no recurring mandate, so it
         // must not claim to auto-renew (that would be shown to the user).
         autoRenew: false
@@ -201,6 +225,22 @@ export const createSubscriptionOrder = asyncHandler(async (req, res) => {
         throw new ApiError(
             409,
             'Your plan is billed through Google Play and renews automatically. Change it in the Android app, or cancel renewal in Google Play first.'
+        );
+    }
+    // A plan bought in the iPhone app is the same case, and Apple is asked the
+    // same question.
+    if (isPossiblyBillingAppleSubscription(currentSubscription) && await appleRowStillRenews(currentSubscription)) {
+        throw new ApiError(
+            409,
+            'Your plan is billed through the App Store and renews automatically. Change it in the iPhone app, or turn off its renewal in your Apple subscriptions first.'
+        );
+    }
+    // And one whose last payment failed: the plan is over here, but Apple goes on
+    // trying the card for up to 60 days, and when that works it has been paid for.
+    if (await appleStillTrying(currentSubscription)) {
+        throw new ApiError(
+            409,
+            'Apple is still trying to take the last payment for your App Store plan, so you could pay twice. Update your payment method in your Apple Account to get that plan back, or turn off its renewal in your Apple subscriptions first.'
         );
     }
 

@@ -486,6 +486,7 @@ export const createSubscriptionNotification = async ({
                 await deliverPush(recipientId, {
                     title: notice.title,
                     body: notice.message,
+                    iphoneBody: notice.iphoneMessage,
                     type: 'subscription',
                     data: { notificationId: String(notification._id), event },
                     url: '/subscription',

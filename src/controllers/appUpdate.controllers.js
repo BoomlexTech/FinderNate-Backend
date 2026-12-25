@@ -46,6 +46,11 @@ const latestRelease = (platform = 'android') =>
  * it already runs this version or a newer one. Phones on a build from before
  * the device register (only `User.fcmToken`) have never reported a version, so
  * they are older than anything announced now.
+ *
+ * iPhones write `User.fcmToken` too, so a token that is registered as an iPhone's (or
+ * a browser's) is left out of those: "Tap to update from Google Play" is wrong there,
+ * and Apple refuses an app that says it. Android builds from before the register said
+ * nothing about their platform and are kept as 'other', so those are still told.
  */
 export const collectUpdateTokens = async (version) => {
     // token -> { userId, upToDate }
@@ -62,9 +67,14 @@ export const collectUpdateTokens = async (version) => {
         });
     }
 
+    const notAndroid = new Set();
+    const otherDevices = UserDevice.find({ platform: { $in: ['ios', 'web'] } }).select('token').lean().cursor();
+    for await (const device of otherDevices) notAndroid.add(device.token);
+
     const legacyUsers = User.find({ fcmToken: { $nin: [null, ''] } }).select('fcmToken').lean().cursor();
     for await (const user of legacyUsers) {
-        if (!phones.has(user.fcmToken)) phones.set(user.fcmToken, { userId: String(user._id), upToDate: false });
+        if (phones.has(user.fcmToken) || notAndroid.has(user.fcmToken)) continue;
+        phones.set(user.fcmToken, { userId: String(user._id), upToDate: false });
     }
 
     return [...phones.entries()]

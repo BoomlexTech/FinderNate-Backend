@@ -54,10 +54,10 @@ const connectionsOf = async (viewerId, authorIds) => {
     return set;
 };
 
-/** Posts by regular users that have an active paid listing. */
+/** Posts by regular users that have an active paid listing. One "paid" in a test build is not. */
 const activeListingPostIds = async (postIds) => {
     if (!postIds.length) return new Set();
-    const rows = await PaidListing.find({ postId: { $in: postIds }, status: 'active', endsAt: { $gt: new Date() } }).select('postId').lean();
+    const rows = await PaidListing.find({ postId: { $in: postIds }, status: 'active', isTest: { $ne: true }, endsAt: { $gt: new Date() } }).select('postId').lean();
     return new Set(rows.map((r) => String(r.postId)));
 };
 

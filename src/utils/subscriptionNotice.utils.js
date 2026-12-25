@@ -62,6 +62,35 @@ export const istDaysUntil = (endDate, now = new Date()) => {
 const planLabel = (plan) => TIER_NAMES[plan] || String(plan || 'paid');
 
 /**
+ * What to do about a plan depends on who sold it, so every sentence that names a
+ * store is here, once per store. A plan bought in the iPhone app is managed in the
+ * App Store and nowhere else; naming Google Play or the website in its notices
+ * would be wrong, and Apple does not allow it on an iPhone.
+ */
+const STORE_WORDS = {
+    google_play: {
+        keep: 'Resubscribe in Google Play to keep it.',
+        changedMind: 'Changed your mind? Resubscribe in Google Play before it ends to keep the plan.',
+        fixPayment: 'Update your payment method in Google Play to restore it.',
+        again: 'You can subscribe again at any time from the Subscription page in the app or on findernate.com.'
+    },
+    app_store: {
+        keep: 'Turn renewal back on in the App Store to keep it.',
+        changedMind: 'Changed your mind? Turn renewal back on in the App Store before it ends to keep the plan.',
+        fixPayment: 'Update your payment method in the App Store to restore it.',
+        again: 'You can subscribe again at any time from the Subscription page in the app.'
+    }
+};
+
+/**
+ * The message as an iPhone's own banner may show it: the facts, and what to do
+ * about them only when that is in the App Store. Apple does not allow an app to
+ * point at any other way to pay. The app leaves such sentences out of its own list
+ * of notices, but it cannot edit the banner iOS draws from a push.
+ */
+const onIphone = (source, facts, advice) => (source === 'app_store' ? `${facts} ${advice}` : facts);
+
+/**
  * Waits for [promise] but never longer than [ms]: resolves with its value, or with
  * undefined once the time is up (after calling [onTimeout]). It does not cancel
  * the work, it only stops waiting for it. A rejection still rejects, so callers
@@ -101,13 +130,15 @@ const TITLES = {
  * @param {string}  [opts.pendingPlan] downgrade_scheduled only: the plan it moves to
  * @param {Date}    [opts.endDate]   when the plan ends, or for downgrade_scheduled
  *                                   when the switch happens
- * @param {string}  [opts.source]    ending_soon only: 'cashfree' | 'google_play'
+ * @param {string}  [opts.source]    who sold the plan: 'cashfree' | 'google_play' |
+ *                                   'app_store'. Decides which store is named
  * @param {number}  [opts.daysLeft]  ending_soon only: calendar days left (istDaysUntil)
- * @param {string}  [opts.reason]    plan_ended only: 'on_hold' | 'paused' when Google
- *                                   Play ended the plan for one of those; absent for
+ * @param {string}  [opts.reason]    plan_ended only: 'on_hold' | 'paused' when the
+ *                                   store ended the plan for one of those; absent for
  *                                   a plan that simply ran out
- * @returns {{event, title, message, email: null | {subject, title, preheader, paragraphs, callout}}|null}
- *          null for an event this does not know.
+ * @returns {{event, title, message, iphoneMessage, email: null | {subject, title, preheader, paragraphs, callout}}|null}
+ *          null for an event this does not know. `iphoneMessage` is only there when
+ *          an iPhone's banner must not say what `message` does (onIphone).
  */
 export const buildSubscriptionNotice = ({ event, plan, pendingPlan, endDate, source, daysLeft, reason }) => {
     const title = TITLES[event];
@@ -115,13 +146,15 @@ export const buildSubscriptionNotice = ({ event, plan, pendingPlan, endDate, sou
 
     const planName = planLabel(plan);
     const date = formatIstDate(endDate);
+    // Only a store renews, holds or pauses a plan, and Play was the first: its
+    // words are the default for the events that can only come from one.
+    const words = STORE_WORDS[source] || STORE_WORDS.google_play;
 
     switch (event) {
         case 'ending_soon': {
             const when = daysLeft === 1 ? 'tomorrow' : `in ${daysLeft} days`;
-            const keep = source === 'google_play'
-                ? 'Resubscribe in Google Play to keep it.'
-                : 'Pay again before it ends (app or findernate.com) to keep it.';
+            const keep = STORE_WORDS[source]?.keep
+                || 'Pay again before it ends (app or findernate.com) to keep it.';
             const ends = date
                 ? `Your ${planName} plan ends ${when}, on ${date}, and then moves to Free.`
                 : `Your ${planName} plan ends ${when} and then moves to Free.`;
@@ -129,6 +162,7 @@ export const buildSubscriptionNotice = ({ event, plan, pendingPlan, endDate, sou
                 event,
                 title,
                 message: `${ends} ${keep}`,
+                iphoneMessage: onIphone(source, ends, keep),
                 email: EMAIL_REMINDER_DAYS.has(daysLeft)
                     ? {
                         subject: date ? `Your Findernate ${planName} plan ends on ${date}` : `Your Findernate ${planName} plan ends soon`,
@@ -170,24 +204,26 @@ export const buildSubscriptionNotice = ({ event, plan, pendingPlan, endDate, sou
                     title: `Your ${planName} plan will not renew`,
                     preheader: date ? `It stays active until ${date}.` : 'It stays active until the end of this period.',
                     paragraphs: [`Your ${planName} plan will not renew.`, stays],
-                    callout: 'Changed your mind? Resubscribe in Google Play before it ends to keep the plan.'
+                    callout: words.changedMind
                 }
             };
         }
 
         case 'plan_ended':
-            // Google Play also reports a failed payment (ON_HOLD) and a pause the
-            // user chose (PAUSED) as "over". Both end the entitlement, but neither
-            // is an ending: telling them "ended" hides that fixing the card, or
-            // waiting for the pause to run out, brings the plan back. The event
-            // stays plan_ended (clients switch on it); only the words differ.
+            // A store also reports a failed payment (Play's ON_HOLD, Apple's
+            // billing retry) and Play a pause the user chose (PAUSED) as "over".
+            // Both end the entitlement, but neither is an ending: telling them
+            // "ended" hides that fixing the card, or waiting for the pause to run
+            // out, brings the plan back. The event stays plan_ended (clients switch
+            // on it); only the words differ.
             if (reason === 'on_hold') {
                 const held = `Your ${planName} plan is on hold because the last payment failed. You are on the Free plan until it is fixed.`;
-                const fix = 'Update your payment method in Google Play to restore it.';
+                const fix = words.fixPayment;
                 return {
                     event,
                     title: 'Your plan is on hold',
                     message: `${held} ${fix}`,
+                    iphoneMessage: onIphone(source, held, fix),
                     email: {
                         subject: `Your Findernate ${planName} plan is on hold`,
                         title: `Your ${planName} plan is on hold`,
@@ -204,6 +240,7 @@ export const buildSubscriptionNotice = ({ event, plan, pendingPlan, endDate, sou
                     event,
                     title: 'Your plan is paused',
                     message: `${paused} ${back}`,
+                    iphoneMessage: paused, // only Google Play has a pause
                     email: {
                         subject: `Your Findernate ${planName} plan is paused`,
                         title: `Your ${planName} plan is paused`,
@@ -222,7 +259,7 @@ export const buildSubscriptionNotice = ({ event, plan, pendingPlan, endDate, sou
                     title: `Your ${planName} plan has ended`,
                     preheader: 'You are on the Free plan now.',
                     paragraphs: [`Your ${planName} plan has ended. You are on the Free plan now.`],
-                    callout: 'You can subscribe again at any time from the Subscription page in the app or on findernate.com.'
+                    callout: words.again
                 }
             };
 

@@ -9,7 +9,7 @@ import { getAdConfig, createAd, myAds, getAd, cancelAd, serveAds, adImpression, 
 import { listingConfig, createListing, myListings, cancelListing } from '../controllers/listings.controllers.js';
 import {
     createPlatformCheckout, verifyPlatformPayment, platformPaymentWebhook, confirmPlayPurchase,
-    getPlatformPaymentConfig, myPlatformPurchases,
+    precheckApplePurchase, confirmApplePurchase, getPlatformPaymentConfig, myPlatformPurchases,
 } from '../controllers/platformPayments.controllers.js';
 import { getBusinessViews, getStatements, getPlusStatus, seoSitemap, seoPost, seoBusiness } from '../controllers/businessGrowth.controllers.js';
 
@@ -59,6 +59,8 @@ platformPayRouter.get('/mine', myPlatformPurchases);
 platformPayRouter.post('/verify', verifyPlatformPayment);
 platformPayRouter.post('/:kind/checkout', createPlatformCheckout);
 platformPayRouter.post('/:kind/play', confirmPlayPurchase);
+platformPayRouter.post('/:kind/apple/precheck', precheckApplePurchase);
+platformPayRouter.post('/:kind/apple', confirmApplePurchase);
 
 export const growthRouter = express.Router();
 growthRouter.use(verifyJWT);

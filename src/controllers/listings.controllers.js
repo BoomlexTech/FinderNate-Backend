@@ -9,7 +9,7 @@ import { getSettingValue } from '../utils/appSettings.utils.js';
 import { notifyActivity } from '../utils/activityNotify.utils.js';
 import { listingChecks, withGst } from '../utils/phase4.rules.js';
 import { verificationConfigured } from '../services/cashfreeVerify.service.js';
-import { gstPercent } from './platformPayments.controllers.js';
+import { gstPercent, isPaymentUnderWay, withPayments } from './platformPayments.controllers.js';
 import { DEFAULT_LISTING_FEES } from '../constants/settings.js';
 
 /**
@@ -75,11 +75,12 @@ export const createListing = asyncHandler(async (req, res) => {
 /** GET /listings/mine */
 export const myListings = asyncHandler(async (req, res) => {
     const rows = await PaidListing.find({ userId: req.user._id }).sort({ createdAt: -1 }).limit(100).populate('postId', 'caption media customization contentType').lean();
-    return res.status(200).json(new ApiResponse(200, { listings: rows }, 'OK'));
+    return res.status(200).json(new ApiResponse(200, { listings: await withPayments(rows) }, 'OK'));
 });
 
 /** DELETE /listings/:id — cancel before paying. */
 export const cancelListing = asyncHandler(async (req, res) => {
+    if (await isPaymentUnderWay(req.params.id)) throw new ApiError(409, 'Your payment for this listing is still being confirmed, so it cannot be cancelled.');
     const r = await PaidListing.updateOne({ _id: req.params.id, userId: req.user._id, status: { $in: ['flagged', 'awaiting_payment'] } }, { $set: { status: 'cancelled' } });
     if (!r.modifiedCount) throw new ApiError(409, 'Only unpaid listings can be cancelled');
     return res.status(200).json(new ApiResponse(200, { cancelled: true }, 'Cancelled'));
@@ -90,7 +91,12 @@ export const runListingExpiry = async () => {
     const due = await PaidListing.find({ status: 'active', endsAt: { $lte: new Date() } }).limit(500).lean();
     for (const l of due) {
         await PaidListing.updateOne({ _id: l._id }, { $set: { status: 'expired' } });
-        await notifyActivity({ recipientId: l.userId, type: 'listing', postId: l.postId, message: 'Your listing has ended. Renew it to show it to everyone again.', data: { listingId: String(l._id) } });
+        await notifyActivity({
+            recipientId: l.userId, type: 'listing', postId: l.postId,
+            message: 'Your listing has ended. Renew it to show it to everyone again.',
+            data: { listingId: String(l._id) },
+            push: { iphoneBody: 'Your listing has ended.' },
+        });
     }
 };
 
@@ -116,6 +122,7 @@ export const adminListingDecision = asyncHandler(async (req, res) => {
         recipientId: listing.userId, type: 'listing', postId: listing.postId,
         message: approve ? 'Your listing was approved. Pay to make it visible to everyone.' : `Your listing was not approved${listing.reviewNote ? `: ${listing.reviewNote}` : '.'}`,
         data: { listingId: String(listing._id) },
+        push: approve ? { iphoneBody: 'Your listing was approved.' } : {},
     });
     return res.status(200).json(new ApiResponse(200, { status: listing.status }, 'Saved'));
 });

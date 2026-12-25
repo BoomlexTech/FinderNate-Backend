@@ -1,7 +1,8 @@
 import cron from 'node-cron';
 import Subscription from '../models/subscription.models.js';
 import { User } from '../models/user.models.js';
-import { downgradeBusinessToFree } from '../controllers/subscription/activation.js';
+import { RENEWING_SOURCES, renewsByItself } from '../constants/subscriptionSources.js';
+import { alignBusinessWithRow, downgradeBusinessToFree } from '../controllers/subscription/activation.js';
 import { announceEndingSoon, announcePlanEnded } from '../controllers/subscription/notices.js';
 import { REMINDER_DAYS, istDaysUntil, settleWithin } from '../utils/subscriptionNotice.utils.js';
 import { FeedCacheManager } from '../utils/cache.utils.js';
@@ -30,20 +31,59 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 // not all of them. Few enough that a burst cannot swamp the mail host.
 const REMINDER_CONCURRENCY = 4;
 
-// How long the reminder job waits for Google Play to say whether a cancelled plan
-// has been switched back on, before reminding on what the row says.
-const PLAY_CHECK_TIMEOUT_MS = 15000;
+// How long the reminder job waits for the store (Google Play or the App Store) to
+// say whether a cancelled plan has been switched back on, before reminding on what
+// the row says.
+const STORE_CHECK_TIMEOUT_MS = 15000;
+
+/** Has renewal been switched back on for a store plan we store as cancelled? */
+const storeConfirmsRenewal = async (subscription) => {
+    if (subscription.source === 'app_store') {
+        const { appleConfirmsRenewal } = await import('../controllers/subscription/appStoreStatus.js');
+        return appleConfirmsRenewal(subscription);
+    }
+    const { playConfirmsRenewal } = await import('../controllers/subscription/googlePlay.js');
+    return playConfirmsRenewal(subscription);
+};
+
+/**
+ * Ending a plan is two writes, the subscription and then the business. When the server
+ * stopped between them, or the second one failed, the business keeps the paid plan and
+ * its place in the feed for free, and nothing looks at a subscription that has ended.
+ * So those that ended in the last days are looked at once more. A no-op for a business
+ * that was set back, which is every one of them on an ordinary night.
+ */
+const finishRecentEndings = async (now) => {
+    const ended = await Subscription.find({
+        status: { $ne: 'active' },
+        updatedAt: { $gte: new Date(now.getTime() - 3 * DAY_MS) }
+    }).select('_id userId').lean();
+    for (const { _id, userId } of ended) {
+        try {
+            await alignBusinessWithRow(_id);
+        } catch (error) {
+            console.error(`❌ Could not finish ending the plan of user ${userId}:`, error?.message || error);
+        }
+    }
+};
 
 // Helper function to handle subscription expiry
 export const handleExpiredSubscriptions = async () => {
     try {
 
         const now = new Date();
+        await finishRecentEndings(now);
 
-        // Find all expired subscriptions that are still marked as 'active'
+        // Find all expired subscriptions that are still marked as 'active', and App
+        // Store plans whose booked downgrade is due: Apple charges for the next
+        // period a few hours early, and the higher plan was kept until its date
+        // (holdUntilItBegins in appStoreStatus.js).
         const expiredSubscriptions = await Subscription.find({
             status: 'active',
-            endDate: { $lt: now }
+            $or: [
+                { endDate: { $lt: now } },
+                { source: 'app_store', pendingPlan: { $ne: null }, pendingPlanAt: { $lt: now } }
+            ]
         });
 
         if (expiredSubscriptions.length === 0) {
@@ -109,6 +149,30 @@ export const handleExpiredSubscriptions = async () => {
                     continue;
                 }
 
+                // ── So does the App Store ─────────────────────────────────────
+                // The same reasoning: Apple charges by itself, may be in its own
+                // grace period, and tells us afterwards. Ask, and take whatever
+                // answer it gives. Simpler than Play in one way: the id never
+                // changes, so there is no successor to wait for.
+                if (subscription.source === 'app_store') {
+                    if (!subscription.appleOriginalTransactionId) {
+                        console.warn(`⚠️ App Store subscription for user ${userId} has no original transaction id — leaving as-is for manual review`);
+                        continue;
+                    }
+                    const { isAppStoreConfigured } = await import('../config/appStore.config.js');
+                    if (!isAppStoreConfigured()) {
+                        console.warn('⚠️ App Store not configured — skipping App Store subscription expiry');
+                        continue;
+                    }
+                    const { reconcileAppleSubscription } = await import('../controllers/subscription/appStore.js');
+                    await reconcileAppleSubscription({
+                        originalTransactionId: subscription.appleOriginalTransactionId,
+                        environment: subscription.appleEnvironment
+                    });
+                    reconciledCount++;
+                    continue;
+                }
+
                 // 1. Update subscription status to expired. Compare-and-set, like
                 //    persistDeactivation: this row was read a while ago, and a
                 //    renewal that landed since (the success-page verify or the
@@ -153,7 +217,7 @@ export const handleExpiredSubscriptions = async () => {
                 }
 
                 // 4. Tell the user. Detached and best-effort: it can never fail the
-                //    expiry above. (A Play row never gets here; reconcile ended it
+                //    expiry above. (A store row never gets here; reconcile ended it
                 //    through persistDeactivation, which does the same.)
                 announcePlanEnded(ended);
 
@@ -172,7 +236,7 @@ export const handleExpiredSubscriptions = async () => {
             failureCount,
             reconciledCount,
             message: `Processed ${successCount} expired subscriptions successfully, ` +
-                     `${reconciledCount} Google Play subscriptions reconciled with the store, ` +
+                     `${reconciledCount} Google Play or App Store subscriptions reconciled with the store, ` +
                      `${failureCount} failures`
         };
 
@@ -193,11 +257,11 @@ export const handleExpiredSubscriptions = async () => {
  * at 7 and 1.
  *
  * Who is reminded: an active plan that nobody will charge again. That is every
- * website (Cashfree) plan, which is one paid month, and a Google Play plan whose
- * renewal the user has switched off. A Play plan that renews is never reminded:
- * Play itself tells those users, and a "your plan ends" for a plan that is about
- * to renew would be wrong. A legacy row has no `source` at all, so the query
- * excludes "Play and renewing" instead of asking for "cashfree".
+ * website (Cashfree) plan, which is one paid month, and a Google Play or App Store
+ * plan whose renewal the user has switched off. A store plan that renews is never
+ * reminded: the store itself tells those users, and a "your plan ends" for a plan
+ * that is about to renew would be wrong. A legacy row has no `source` at all, so
+ * the query excludes "a store, and renewing" instead of asking for "cashfree".
  *
  * Safe to run twice, or from two instances at once: each reminder is claimed with
  * one atomic update before it is sent (announceEndingSoon), so a re-run, a
@@ -206,10 +270,10 @@ export const handleExpiredSubscriptions = async () => {
  * fresh countdown on its own. A run that is missed on the exact day is not made
  * up the next day: that reminder would say the wrong number of days.
  *
- * A Google Play plan we store as cancelled is checked with Play first: the user
+ * A store plan we store as cancelled is checked with that store first: the user
  * may have switched renewal back on without that reaching us, and a "resubscribe
  * to keep it" for a plan that renews is exactly the message this must never send.
- * When Play cannot be asked the stored value stands.
+ * When the store cannot be asked the stored value stands.
  *
  * One bad row (a deleted user, a failed write) is logged and skipped; it cannot
  * stop the rows after it. Rows are worked REMINDER_CONCURRENCY at a time, and a
@@ -230,23 +294,22 @@ export const sendExpiryReminders = async ({ now = new Date() } = {}) => {
         const upcoming = await Subscription.find({
             status: 'active',
             endDate: { $gt: now, $lte: horizon },
-            $nor: [{ source: 'google_play', autoRenew: true }]
+            $nor: [{ source: { $in: RENEWING_SOURCES }, autoRenew: true }]
         });
 
         const remind = async (subscription) => {
             try {
                 const daysLeft = istDaysUntil(subscription.endDate, now);
                 if (!REMINDER_DAYS.includes(daysLeft)) return;
-                if (subscription.source === 'google_play' && subscription.autoRenew === true) return;
+                if (renewsByItself(subscription.source) && subscription.autoRenew === true) return;
 
-                // Only asked of Play for a day a reminder is due, so this is a
-                // handful of calls a day, not one per Play subscriber.
-                if (subscription.source === 'google_play') {
-                    const { playConfirmsRenewal } = await import('../controllers/subscription/googlePlay.js');
+                // Only asked of the store for a day a reminder is due, so this is a
+                // handful of calls a day, not one per store subscriber.
+                if (renewsByItself(subscription.source)) {
                     const renews = await settleWithin(
-                        playConfirmsRenewal(subscription),
-                        PLAY_CHECK_TIMEOUT_MS,
-                        () => console.warn(`⚠️ Google Play did not answer for user ${subscription.userId} in ${PLAY_CHECK_TIMEOUT_MS} ms — reminding on the stored state`)
+                        storeConfirmsRenewal(subscription),
+                        STORE_CHECK_TIMEOUT_MS,
+                        () => console.warn(`⚠️ ${subscription.source === 'app_store' ? 'The App Store' : 'Google Play'} did not answer for user ${subscription.userId} in ${STORE_CHECK_TIMEOUT_MS} ms — reminding on the stored state`)
                     );
                     if (renews) {
                         summary.renewing++;

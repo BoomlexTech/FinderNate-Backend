@@ -10,18 +10,21 @@ import {
     PLAY_PACKAGE_NAME
 } from '../../config/googlePlay.config.js';
 import {
+    alignBusinessWithRow,
     findRedemption,
     isEntitledNow,
     isPossiblyBillingPlaySubscription,
     isRenewingPlaySubscription,
+    isTestPlan,
     persistActivation,
     persistDeactivation,
     planChangeMessage,
-    planRank,
+    refreshStoreFacts,
+    runningPlanCovers,
     syncBusinessToSubscription,
     toPublicSubscription
 } from './activation.js';
-import { announceFactChanges } from './notices.js';
+import { RETRY_WINDOW_MS, appStoreDeps, appleRowStillRenews } from './appStoreStatus.js';
 import {
     PaymentLogger,
     SubscriptionLogger,
@@ -214,54 +217,22 @@ const isEndedPurchase = (details, now = new Date()) =>
     ENDED_STATES.has(details.state) ||
     (details.state === STATE_CANCELED && details.expiryTime <= now);
 
-const sameTime = (a, b) =>
-    (a ? new Date(a).getTime() : null) === (b ? new Date(b).getTime() : null);
-
 /**
  * Brings the facts Play owns up to date on a row that already points at this
- * token, without re-running the whole activation (Business upsert, cache sweep).
+ * token, without re-running the whole activation (refreshStoreFacts, shared with
+ * the App Store path).
  *
  * This is what makes the same receipt useful twice: the order id of a
  * subscription does not change when the user switches renewal back on
- * (RESTARTED) or schedules a downgrade, so the "already redeemed" guard used to
- * answer "already active" and throw the new information away.
+ * (RESTARTED) or schedules a downgrade.
  */
-const refreshPlayFacts = async (subscription, details) => {
-    const pendingPlanAt = details.pendingPlan ? details.expiryTime : null;
-    let changed = false;
-    // For the notices below: what the user was told the plan looked like.
-    const before = {
-        autoRenew: subscription.autoRenew,
-        pendingPlan: subscription.pendingPlan || null,
-        pendingPlanAt: subscription.pendingPlanAt || null
-    };
-
-    if (subscription.autoRenew !== details.autoRenewing) {
-        subscription.autoRenew = details.autoRenewing;
-        changed = true;
-    }
-    if (!sameTime(subscription.endDate, details.expiryTime)) {
-        subscription.endDate = details.expiryTime;
-        changed = true;
-    }
-    if ((subscription.pendingPlan || null) !== details.pendingPlan) {
-        subscription.pendingPlan = details.pendingPlan;
-        changed = true;
-    }
-    if (!sameTime(subscription.pendingPlanAt, pendingPlanAt)) {
-        subscription.pendingPlanAt = pendingPlanAt;
-        changed = true;
-    }
-
-    if (changed) {
-        await subscription.save();
-        // This is the one place Play turning renewal off, or scheduling a
-        // downgrade, is written, so it is where the user is told. Detached; see
-        // notices.js for why two callers seeing the same change still send once.
-        announceFactChanges(subscription, before, { cancelled: details.state === STATE_CANCELED });
-    }
-    return changed;
-};
+const refreshPlayFacts = (subscription, details) =>
+    refreshStoreFacts(subscription, {
+        autoRenew: details.autoRenewing,
+        endDate: details.expiryTime,
+        pendingPlan: details.pendingPlan,
+        cancelled: details.state === STATE_CANCELED
+    });
 
 /**
  * Has this token been replaced, as far as the user's row knows?
@@ -320,6 +291,32 @@ export const playRowStillRenews = async (subscription) => {
         }
     }
     return false;
+};
+
+/**
+ * Will Google Play charge again, by itself, for the plan that [subscription] USED to
+ * have? A payment that failed puts the plan on hold while Play goes on trying, and a
+ * paused plan goes on when the pause is over. On our side both have ended, but the
+ * plan comes back and is paid for. Asked before a plan is sold in the iPhone app,
+ * because Apple cannot be told to give the money back.
+ *
+ * The counterpart of appleStillTrying (appStoreStatus.js). When Play cannot be asked
+ * the answer is no, for the reason given at playRowStillRenews.
+ */
+export const playStillTrying = async (subscription) => {
+    if (subscription?.source !== 'google_play' || subscription.status === 'active') return false;
+    if (!subscription.playPurchaseToken || !isGooglePlayConfigured()) return false;
+    if (Date.now() - new Date(subscription.endDate).getTime() > RETRY_WINDOW_MS) return false;
+
+    try {
+        const details = readPurchase(await getSubscriptionPurchase(subscription.playPurchaseToken));
+        if (details.replaced || !details.autoRenewing) return false;
+        // Or it is running again, and we have not heard yet.
+        return ENTITLED_STATES.has(details.state) || Boolean(PLAN_ENDED_REASON[details.state]);
+    } catch (error) {
+        ErrorLogger.logPaymentGatewayError(String(subscription.userId), null, error);
+        return false;
+    }
 };
 
 /**
@@ -386,15 +383,18 @@ export const playConfirmsRenewal = async (subscription) => {
  *     the right outcome for a purchase that should not exist. "Really renews" is
  *     asked of Play (playRowStillRenews), not read from our copy, so a
  *     replacement that arrives without `linkedPurchaseToken`, or a renewal the
- *     user has just switched off, is not refused on stale data.
- *  5. Anything else — no row, a lapsed row, a Cashfree row, or a Play plan that
+ *     user has just switched off, is not refused on stale data. A plan bought in
+ *     the iPhone app that really renews (asked of Apple, appleRowStillRenews) is
+ *     refused the same way, for the same reason: both would go on charging.
+ *  5. Anything else — no row, a lapsed row, a Cashfree row, or a store plan that
  *     will not bill again — is a plain activation, and persistActivation retires
- *     whatever Play token the row held. One exception, to protect what the user
- *     paid for on the website: a Play purchase that is already cancelled and is
- *     no better than the running website plan (same or lower tier, ending no
- *     later) is only acknowledged. The app replays every purchase it owns at each
- *     start, and a restore must not trade a longer or higher paid plan for it. It
- *     is applied normally once the website plan has run out.
+ *     whatever Play token the row held (and clears the App Store fields). One
+ *     exception, to protect what the user paid for elsewhere: a Play purchase that
+ *     is already cancelled and is no better than the running website or App Store
+ *     plan (same or lower tier, ending no later) is only acknowledged. The app
+ *     replays every purchase it owns at each start, and a restore must not trade a
+ *     longer or higher paid plan for it. It is applied normally once that plan has
+ *     run out.
  */
 const activateForPlayPurchase = async (args) => {
     try {
@@ -423,7 +423,7 @@ const applyPlayPurchase = async ({ user, details, purchaseToken }) => {
 
     let subscription = record;
     let alreadyApplied = false;
-    let keptWebsitePlan = false;
+    let keptRunningPlan = false;
     let previousPlan = null;
 
     const isOwnToken = Boolean(record?.playPurchaseToken) && record.playPurchaseToken === purchaseToken;
@@ -491,14 +491,23 @@ const applyPlayPurchase = async ({ user, details, purchaseToken }) => {
             409,
             'You already have a plan that renews through Google Play. Use Upgrade or Downgrade to change it.'
         );
+    } else if (await appleRowStillRenews(record)) {
+        //    The same, on top of a renewing App Store plan. A plan they had before and
+        //    that Play is charging for again is not refunded by not acknowledging it,
+        //    so that one needs a person.
+        if (retiredButLive) alertPlayBesideApple({ user, record, details });
+        throw new ApiError(
+            409,
+            'You already have a plan that renews through the App Store. Change it in the iPhone app, or turn off its renewal in your Apple subscriptions first.'
+        );
     } else if (existing && !retiredButLive) {
         // Same user, same receipt, but not the token the row points at and not
         // linked to it. Treat it as already granted, as this always has.
         alreadyApplied = true;
-    } else if (websitePlanCovers(record, details)) {
-        // 5, the exception: keep the website plan, still acknowledge.
+    } else if (otherPlanCovers(record, details)) {
+        // 5, the exception: keep the plan bought elsewhere, still acknowledge.
         alreadyApplied = true;
-        keptWebsitePlan = true;
+        keptRunningPlan = true;
     } else {
         // 5. Nothing to conflict with.
         await activate();
@@ -525,26 +534,54 @@ const applyPlayPurchase = async ({ user, details, purchaseToken }) => {
         }
     }
 
-    return { subscription, alreadyApplied, ignored: false, kept: keptWebsitePlan, previousPlan };
+    return { subscription, alreadyApplied, ignored: false, kept: keptRunningPlan, previousPlan };
 };
 
 /**
- * Is [record] a website plan that is running now and already at least as good as
- * the cancelled Play purchase [details]? See case 5 of activateForPlayPurchase.
- * A purchase that still renews is never "covered": it is a real subscription.
+ * One email per charge: a Google Play plan that this user had moved away from has come
+ * back (a failed payment that worked after all, a pause that is over) while they pay
+ * for an App Store plan. We cannot stop either of the two from here.
  */
-const websitePlanCovers = (record, details, now = new Date()) =>
-    record?.source === 'cashfree' &&
-    isEntitledNow(record, now) &&
-    !details.autoRenewing &&
-    planRank(record.plan) >= planRank(details.plan) &&
-    new Date(record.endDate) >= details.expiryTime;
+const alertPlayBesideApple = ({ user, record, details }) => {
+    const names = { play: SUBSCRIPTION_PLANS[details.plan]?.name || details.plan, apple: SUBSCRIPTION_PLANS[record.plan]?.name || record.plan };
+    void appStoreDeps.sendAdminAlertOnce(`play-beside-apple:${details.orderId}`, {
+        subject: 'A user is paying for two plans',
+        title: 'A user is paying for two plans',
+        preheader: `${user.fullName || user.username || 'A user'}: ${names.play} in Google Play and ${names.apple} in the App Store.`,
+        intro: 'Google Play has charged for a plan again that this person had moved away from, and their App Store plan renews as well. The App Store plan is the one that is switched on.',
+        details: [
+            ['Account', [user.fullName, user.username && `@${user.username}`].filter(Boolean).join(' ')],
+            ['Email', user.email],
+            ['User id', String(user._id)],
+            ['Charged again in Google Play', names.play],
+            ['Google Play order', details.orderId],
+            ['Renews in the App Store', names.apple]
+        ],
+        footer: 'Ask them which one they want to keep. A Google Play order can be refunded and cancelled in Play Console, under Order management. The App Store plan is theirs to cancel, in their Apple subscriptions.'
+    });
+};
+
+/**
+ * Is [record] a plan bought on the website or in the iPhone app that is running
+ * now and already at least as good as the cancelled Play purchase [details]? See
+ * case 5 of activateForPlayPurchase, and runningPlanCovers for the comparison. A
+ * test plan covers nothing that was paid for.
+ */
+const otherPlanCovers = (record, details) =>
+    ['cashfree', 'app_store'].includes(record?.source) &&
+    !isTestPlan(record) &&
+    runningPlanCovers(record, {
+        plan: details.plan,
+        endDate: details.expiryTime,
+        autoRenew: details.autoRenewing
+    });
 
 /**
  * What a verify/sync answer says about the user's plan, in the same shape the
- * Cashfree verify answer has so the clients can read both the same way.
+ * Cashfree verify answer has so the clients can read both the same way. The App
+ * Store path (appStore.js) answers with it too.
  */
-const buildVerifyResponse = async ({ userId, subscription, plan, message, paymentId, ignored = false }) => {
+export const buildVerifyResponse = async ({ userId, subscription, plan, message, paymentId, ignored = false }) => {
     const Business = (await import('../../models/business.models.js')).default;
     const businessDoc = await Business.findOne({ userId });
 
@@ -665,8 +702,9 @@ export const verifyGooglePlayPurchase = asyncHandler(async (req, res) => {
     const { subscription, alreadyApplied, kept, previousPlan } =
         await activateForPlayPurchase({ user, details, purchaseToken });
 
-    // A cancelled Play purchase the website plan already covers: acknowledged,
-    // not applied. Say what the user's plan really is, not what the purchase was.
+    // A cancelled Play purchase the plan bought elsewhere already covers:
+    // acknowledged, not applied. Say what the user's plan really is, not what the
+    // purchase was.
     if (kept) {
         res.status(200).json(
             new ApiResponse(200, await buildVerifyResponse({
@@ -936,6 +974,9 @@ export const reconcilePlaySubscription = async (purchaseToken) => {
                 status: 'expired',
                 reason: PLAN_ENDED_REASON[details.state]
             });
+        } else if (matchedCurrent) {
+            // Ended before. If that stopped half way the Business still has the plan.
+            await alignBusinessWithRow(subscription._id);
         }
         return { reconciled: true, state: details.state, active: false };
     }

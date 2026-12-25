@@ -396,9 +396,10 @@ export const clientErrorRateLimit = rateLimit({
     store: new RedisStore({ prefix: "rl:clienterr:", windowMs: 10 * 60 * 1000 })
 });
 
-// POST /subscription/google-play/sync. Unlike the other subscription routes it
-// makes a call to Google's Developer API on every request (one purchases.
-// subscriptionsv2.get), and that API has a quota the whole platform shares, so
+// POST /subscription/google-play/sync and /subscription/apple/sync. Unlike the
+// other subscription routes they make a call to the store's API on every request
+// (Google: one purchases.subscriptionsv2.get; Apple: one Get All Subscription
+// Statuses), and those APIs have a quota the whole platform shares, so
 // one account looping on it could starve the verify calls and the renewal
 // notifications that real purchases depend on. A real user asks once, right
 // after scheduling a plan change, so the budget is small. Keyed by user id (the
@@ -417,6 +418,24 @@ export const subscriptionSyncRateLimit = rateLimit({
     keyGenerator: (req) => String(req.user?._id || 'anonymous'),
     passOnStoreError: true,
     store: new RedisStore({ prefix: 'rl:subsync:', windowMs: 60 * 1000 })
+});
+
+// POST /subscription/apple/notification. Apple's own servers post here, without a
+// session, and so can anybody else: the address is in this public repository. Each
+// message costs some milliseconds of checking signatures on the one thread that
+// everything runs on (its size is limited in the handler). Apple sends a handful a day
+// for each subscriber, from a few addresses, and repeats a refused one after an hour,
+// so this is far above what it needs. Keyed by IP. Fails open: Apple's messages matter
+// more than this limit.
+export const appStoreNotificationRateLimit = rateLimit({
+    windowMs: 60 * 1000, // 1 minute
+    max: 300,
+    message: { success: false },
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: (req) => req.method === 'OPTIONS',
+    passOnStoreError: true,
+    store: new RedisStore({ prefix: 'rl:applenotif:', windowMs: 60 * 1000 })
 });
 
 // Rate limiter for notification endpoints

@@ -4,20 +4,23 @@
 // This module exists because of the Razorpay lesson recorded in payment.js: a
 // second activation path once held a verbatim copy of the renewal arithmetic,
 // the two copies drifted, and only one of them ever got the month-overflow fix.
-// Google Play Billing is that second path arriving again, so the shared parts
-// live here and both callers import them rather than copying them.
+// Google Play Billing is that second path arriving again, and Apple In-App
+// Purchase the third, so the shared parts live here and all callers import them
+// rather than copying them.
 //
 // What is NOT here: deciding which plan was bought, checking that the money
 // actually arrived, and attributing the payment to an account. Those are
 // gateway-specific — Cashfree answers them from an order we fetch, Google Play
-// from a purchase we fetch — and each caller does its own before calling in.
+// from a purchase we fetch, the App Store from the subscription status we ask
+// Apple for — and each caller does its own before calling in.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import Subscription from '../../models/subscription.models.js';
 import { sendAdminAlert } from '../../utils/adminAlert.utils.js';
 import { needsAccountManagerAlert } from '../../utils/accountManager.utils.js';
-import { announceActivation, announcePlanEnded, reopenActivationNotice } from './notices.js';
+import { announceActivation, announceFactChanges, announcePlanEnded, reopenActivationNotice } from './notices.js';
 import { tierRank } from '../../utils/planLimits.js';
+import { isRealMoney } from '../../utils/appStore.rules.js';
 
 /**
  * Which Business.plan tier a subscription maps to: Basic -> 'basic',
@@ -169,8 +172,64 @@ export const isPossiblyBillingPlaySubscription = (subscription) =>
         subscription.playPurchaseToken
     );
 
+/**
+ * The same two questions for a plan bought in the iPhone app: Apple charges
+ * again by itself just as Play does, so the same double billing is possible. The
+ * loose form only says "worth asking Apple"; appleRowStillRenews
+ * (appStoreStatus.js) does the asking.
+ */
+export const isRenewingAppleSubscription = (subscription, now = new Date()) =>
+    Boolean(
+        subscription &&
+        subscription.source === 'app_store' &&
+        subscription.autoRenew === true &&
+        isEntitledNow(subscription, now)
+    );
+
+export const isPossiblyBillingAppleSubscription = (subscription) =>
+    Boolean(
+        subscription &&
+        subscription.source === 'app_store' &&
+        subscription.status === 'active' &&
+        subscription.autoRenew === true &&
+        subscription.appleOriginalTransactionId
+    );
+
+/**
+ * A plan from Apple's sandbox (TestFlight, App Review). It runs and renews like any
+ * other, but nobody pays for it, so it must never keep anybody from buying.
+ */
+export const isTestPlan = (subscription) =>
+    subscription?.source === 'app_store' &&
+    Boolean(subscription.appleEnvironment) &&
+    !isRealMoney(subscription.appleEnvironment);
+
+/**
+ * When the period of the plan they are on ends. That is `endDate`, except in the
+ * last hours before a downgrade that Apple has already charged for: the row then
+ * runs to the end of the NEXT period (holdUntilItBegins in appStoreStatus.js).
+ */
+export const periodEnd = ({ source, endDate, pendingPlanAt }) =>
+    source === 'app_store' && pendingPlanAt && new Date(pendingPlanAt) < new Date(endDate) ? pendingPlanAt : endDate;
+
 /** Premium (corporate) > Pro (small_business) > Basic > Free; an unknown plan counts as Free. */
 export const planRank = (plan) => tierRank(plan);
+
+/**
+ * Is the plan on [record] running now, and at least as good as a store purchase
+ * that will not renew: the same tier or a higher one, ending no earlier?
+ *
+ * Both apps hand every purchase they own back to us now and then. A cancelled one
+ * is still genuine and still paid until its end, but applying it must not trade a
+ * longer or higher plan the user has since paid for elsewhere. It applies normally
+ * once that plan has run out. A purchase that still renews is never "covered": it
+ * is a real subscription that is being charged for.
+ */
+export const runningPlanCovers = (record, { plan, endDate, autoRenew }, now = new Date()) =>
+    isEntitledNow(record, now) &&
+    !autoRenew &&
+    planRank(record.plan) >= planRank(plan) &&
+    new Date(record.endDate) >= new Date(endDate);
 
 /**
  * The success line for an activation. "Upgraded" is only true for an upgrade, so
@@ -234,6 +293,9 @@ const trimRetiredPlayTokens = async (subscription) => {
  * `redeemedPaymentIds` (the whole replay-guard history), `retiredPlayTokens` and
  * `sentNotices` (which plan notices were already sent, see notices.js).
  * Everything else is kept as it was so no client has to change.
+ *
+ * An App Store plan also loses Apple's original transaction id, and `paymentId`
+ * with it: on a first purchase the two are the same number.
  */
 export const toPublicSubscription = (subscription) => {
     if (!subscription) return null;
@@ -244,25 +306,148 @@ export const toPublicSubscription = (subscription) => {
     delete plain.redeemedPaymentIds;
     delete plain.retiredPlayTokens;
     delete plain.sentNotices;
+    delete plain.appleOriginalTransactionId;
+    delete plain.appleAskedAt;
+    delete plain.appleCarriedOver;
+    if (plain.source === 'app_store') delete plain.paymentId;
     return plain;
+};
+
+/**
+ * Thrown when a row is no longer the one a decision was made on. Whoever decided
+ * reads the row again and decides again (see activateForApplePurchase).
+ */
+export class RowChangedError extends Error {
+    constructor() {
+        super('The subscription changed while it was being updated');
+        this.name = 'RowChangedError';
+    }
+}
+
+/**
+ * Did a write lose against another one for the same row? Mongoose reports it in
+ * three ways: the row's version moved on, the extra conditions of a save no
+ * longer hold, or (for a brand-new user) the unique userId is already taken.
+ */
+export const isLostRace = (error) =>
+    ['VersionError', 'DocumentNotFoundError', 'RowChangedError'].includes(error?.name) || error?.code === 11000;
+
+// save(), but only while the row in the database still has the receipt, the status
+// and Apple's answer that the decision was made on ([decidedOn]; without it this is a
+// plain save). `$where` is Mongoose's own way to add conditions to a save, so the
+// hooks and the version check run as always. `null` also matches a field the row does
+// not have.
+const saveAsDecidedOn = async (subscription, decidedOn) => {
+    if (decidedOn) {
+        subscription.$where = {
+            paymentId: decidedOn.paymentId ?? null,
+            status: decidedOn.status,
+            appleAskedAt: decidedOn.appleAskedAt ?? null
+        };
+    }
+    await subscription.save();
+    subscription.$where = undefined;
+};
+
+const sameTime = (a, b) =>
+    (a ? new Date(a).getTime() : null) === (b ? new Date(b).getTime() : null);
+
+/**
+ * Brings the facts a store owns up to date on a row that already follows this
+ * very subscription, without re-running the whole activation (Business upsert,
+ * cache sweep). Shared by Google Play and the App Store.
+ *
+ * This is what makes the same receipt useful twice: the receipt of a
+ * subscription does not change when the user switches renewal back on or
+ * schedules a downgrade, so the "already redeemed" guard used to answer "already
+ * active" and throw the new information away.
+ *
+ * [cancelled] is whether the store says outright that renewal was switched off
+ * (see announceFactChanges). [decidedOn] writes only while the row still holds
+ * that receipt: an App Store subscription keeps one id for life, so without it a
+ * slow answer about last month could put last month's end date over a renewal
+ * that landed in between. [pendingPlanAt] is the end of the period unless the
+ * caller knows better. [appleAskedAt] is when Apple was asked for these facts.
+ */
+export const refreshStoreFacts = async (
+    subscription,
+    { autoRenew, endDate, pendingPlan, pendingPlanAt = pendingPlan ? endDate : null, cancelled, appleAskedAt },
+    { decidedOn: seen } = {}
+) => {
+    // The row is changed in place below, and may BE the one the decision was made on.
+    const decidedOn = seen && { paymentId: seen.paymentId, status: seen.status, appleAskedAt: seen.appleAskedAt };
+    let changed = false;
+    // For the notices below: what the user was told the plan looked like.
+    const before = {
+        autoRenew: subscription.autoRenew,
+        pendingPlan: subscription.pendingPlan || null,
+        pendingPlanAt: subscription.pendingPlanAt || null
+    };
+
+    if (subscription.autoRenew !== autoRenew) {
+        subscription.autoRenew = autoRenew;
+        changed = true;
+    }
+    if (!sameTime(subscription.endDate, endDate)) {
+        subscription.endDate = endDate;
+        changed = true;
+    }
+    if ((subscription.pendingPlan || null) !== pendingPlan) {
+        subscription.pendingPlan = pendingPlan;
+        changed = true;
+    }
+    if (!sameTime(subscription.pendingPlanAt, pendingPlanAt)) {
+        subscription.pendingPlanAt = pendingPlanAt;
+        changed = true;
+    }
+    // Which answer the row shows. Also written when it said nothing new, or an older
+    // answer that is still on its way could undo it; but not over and over within the
+    // same second, when the app and three notifications ask the same question.
+    if (appleAskedAt && (changed || appleAskedAt - (subscription.appleAskedAt || 0) > 1000)) {
+        subscription.appleAskedAt = appleAskedAt;
+        changed = true;
+    }
+
+    if (changed) {
+        await saveAsDecidedOn(subscription, decidedOn);
+        // This is the one place a store turning renewal off, or scheduling a
+        // downgrade, is written, so it is where the user is told. Detached; see
+        // notices.js for why two callers seeing the same change still send once.
+        announceFactChanges(subscription, before, { cancelled });
+    }
+    return changed;
 };
 
 /**
  * Writes an activation that the caller has already validated.
  *
- * [endDate] is the caller's to compute, because the two gateways disagree about
+ * [endDate] is the caller's to compute, because the gateways disagree about
  * who owns that date: for Cashfree we derive it ourselves with addOneMonth,
- * whereas Google Play tells us the expiry outright and is authoritative — it
- * has already applied any proration, pause, grace period or free trial, so
- * recomputing it locally would fight the store and drift.
+ * whereas Google Play and the App Store tell us the expiry outright and are
+ * authoritative — they have already applied any proration, pause, grace period
+ * or free trial, so recomputing it locally would fight the store and drift.
  *
  * Whatever Play token the row held before and no longer holds afterwards is
  * moved to `retiredPlayTokens` here, in the one place the row is rewritten, so
  * no caller can forget: a replacement purchase retires the old token, and a
- * Cashfree activation retires the Play token it displaces (and clears it, so the
- * row no longer claims to be Play-backed). [pendingPlan] / [pendingPlanAt] are a
- * scheduled switch Play reported; leaving them out clears any earlier one, which
- * is what "the switch happened" and "the user changed their mind" both need.
+ * Cashfree or App Store activation retires the Play token it displaces (and
+ * clears it, so the row no longer claims to be Play-backed). In the same way any
+ * activation that is not Apple's clears the App Store fields. Apple's id needs no
+ * retired list: it never changes, and a receipt this user already used is in
+ * `redeemedPaymentIds`. [pendingPlan] / [pendingPlanAt] are a scheduled switch the
+ * store reported; leaving them out clears any earlier one, which is what "the
+ * switch happened" and "the user changed their mind" both need.
+ *
+ * [appleAskedAt] is when Apple was asked for the answer behind this activation, and
+ * [appleCarriedOver] the App Store time a website purchase was added to (both in the
+ * model). Leaving either out clears it.
+ *
+ * [decidedOn] is the row the caller looked at when it decided to activate (null
+ * when there was none). With it, the write goes through only if the row still has
+ * that receipt and status, and fails with an error isLostRace recognises if not.
+ * Apple's verify and notification paths need it: both write the same row under
+ * the same never-changing id, so nothing else would tell the later answer from
+ * the earlier one. Left out, nothing is compared.
  */
 export const persistActivation = async ({
     user,
@@ -274,10 +459,17 @@ export const persistActivation = async ({
     autoRenew = true,
     playPurchaseToken = null,
     playProductId = null,
+    appleOriginalTransactionId = null,
+    appleProductId = null,
+    appleEnvironment = null,
+    appleAskedAt = null,
+    appleCarriedOver,
     pendingPlan = null,
-    pendingPlanAt = null
+    pendingPlanAt = null,
+    decidedOn
 }) => {
     let subscription = await Subscription.findOne({ userId: user._id });
+    if (decidedOn !== undefined && Boolean(subscription) !== Boolean(decidedOn)) throw new RowChangedError();
     const previousPlan = subscription?.plan;
     const previousStatus = subscription?.status;
     // The plan the user was actually ENTITLED to before this write, so a caller
@@ -293,6 +485,7 @@ export const persistActivation = async ({
         status: previousStatus || null,
         entitledPlan: previousEntitledPlan,
         token: subscription?.playPurchaseToken || null,
+        appleId: subscription?.appleOriginalTransactionId || null,
         pendingPlan: subscription?.pendingPlan || null,
         pendingPlanAt: subscription?.pendingPlanAt || null
     };
@@ -319,16 +512,29 @@ export const persistActivation = async ({
                 subscription.retiredPlayTokens.pull(playPurchaseToken);
             }
             subscription.playPurchaseToken = playPurchaseToken;
-        } else if (source === 'cashfree' && subscription.playPurchaseToken) {
+        } else if ((source === 'cashfree' || source === 'app_store') && subscription.playPurchaseToken) {
             retirePlayToken(subscription, subscription.playPurchaseToken);
             subscription.playPurchaseToken = null;
             subscription.playProductId = null;
         }
         if (playProductId)     subscription.playProductId = playProductId;
 
+        if (source === 'app_store') {
+            subscription.appleOriginalTransactionId = appleOriginalTransactionId;
+            subscription.appleProductId = appleProductId;
+            subscription.appleEnvironment = appleEnvironment;
+            subscription.appleAskedAt = appleAskedAt;
+        } else if (source && subscription.appleOriginalTransactionId) {
+            subscription.appleOriginalTransactionId = null;
+            subscription.appleProductId = null;
+            subscription.appleEnvironment = null;
+            subscription.appleAskedAt = null;
+        }
+        subscription.appleCarriedOver = appleCarriedOver;
+
         subscription.pendingPlan   = pendingPlan;
         subscription.pendingPlanAt = pendingPlanAt;
-        await subscription.save();
+        await saveAsDecidedOn(subscription, decidedOn);
         await trimRetiredPlayTokens(subscription);
     } else {
         subscription = await Subscription.create({
@@ -342,6 +548,10 @@ export const persistActivation = async ({
             source: source || undefined,
             playPurchaseToken: playPurchaseToken || undefined,
             playProductId: playProductId || undefined,
+            appleOriginalTransactionId: appleOriginalTransactionId || undefined,
+            appleProductId: appleProductId || undefined,
+            appleEnvironment: appleEnvironment || undefined,
+            appleAskedAt: appleAskedAt || undefined,
             pendingPlan,
             pendingPlanAt
         });
@@ -405,6 +615,37 @@ export const syncBusinessToSubscription = async (subscription) => {
 };
 
 /**
+ * A last look after an activation: makes the Business doc agree with the row as
+ * it is NOW, whichever way that has gone since.
+ *
+ * Between our write of the row and our write of the Business, another writer (an
+ * upgrade, a refund) may have done both of its own, and then ours put the older
+ * plan back. Whoever writes last also looks last, so everybody looking once more
+ * after writing leaves the two agreeing, without a lock. It writes nothing when
+ * they already do, and nothing for a plan that is past its date but has not been
+ * ended: the store may be renewing it right now, and that is not ours to decide.
+ */
+export const alignBusinessWithRow = async (subscriptionId) => {
+    const Business = (await import('../../models/business.models.js')).default;
+    for (let look = 0; look < 3; look++) {
+        const row = await Subscription.findOne({ _id: subscriptionId });
+        if (!row) return;
+        if (row.status === 'active') {
+            if (!await syncBusinessToSubscription(row)) return;
+            continue;
+        }
+        const business = await Business.findOne({ userId: row.userId }).select('plan').lean();
+        if (!business || business.plan === 'plan1') return;
+        await downgradeBusinessToFree(row.userId);
+        try {
+            await invalidateCaches(row.userId);
+        } catch (cacheError) {
+            console.error('Cache invalidation error:', cacheError);
+        }
+    }
+};
+
+/**
  * Ends a subscription that the store says is over (expired, revoked, refunded,
  * or cancelled past its paid-through date). Downgrades the Business doc back to
  * the free tier so paid features stop working.
@@ -432,25 +673,40 @@ export const syncBusinessToSubscription = async (subscription) => {
  * else changed it, this is no longer our decision, and null is returned without
  * touching the Business.
  *
+ * For an App Store row the id alone is not enough: Apple keeps the same one when
+ * the user renews, upgrades or comes back, so "it still has the id we read" is
+ * true even when the plan was paid for again a moment ago. The receipt changes
+ * every time, so that is compared as well, and so is which answer of Apple's the row
+ * showed. [appleAskedAt] is when Apple was asked for the answer that ends it.
+ *
  * [reason] only shapes the words of the "plan ended" notice: 'on_hold' or
- * 'paused' when Play ended the plan for that (a failed payment, a pause the user
- * chose), nothing for a plan that simply ran out. See announcePlanEnded.
+ * 'paused' when the store ended the plan for that (a failed payment, a pause the
+ * user chose), nothing for a plan that simply ran out. See announcePlanEnded.
  */
-export const persistDeactivation = async ({ subscription, status = 'expired', reason }) => {
+export const persistDeactivation = async ({ subscription, status = 'expired', reason, appleAskedAt }) => {
     const ended = await Subscription.findOneAndUpdate(
         {
             _id: subscription._id,
             status: subscription.status,
-            playPurchaseToken: subscription.playPurchaseToken || null
+            playPurchaseToken: subscription.playPurchaseToken || null,
+            appleOriginalTransactionId: subscription.appleOriginalTransactionId || null,
+            ...(subscription.appleOriginalTransactionId
+                ? { paymentId: subscription.paymentId, appleAskedAt: subscription.appleAskedAt || null }
+                : {})
         },
         // Nothing is left to switch to once the subscription itself is over.
-        { $set: { status, autoRenew: false, pendingPlan: null, pendingPlanAt: null } },
+        {
+            $set: {
+                status, autoRenew: false, pendingPlan: null, pendingPlanAt: null,
+                ...(appleAskedAt ? { appleAskedAt } : {})
+            }
+        },
         { new: true }
     );
     if (!ended) return null;
 
     // The plan is over, so the payment it was bought with can announce itself
-    // again if Play ever reports that same order live (see reopenActivationNotice).
+    // again if the store ever reports that same order live (see reopenActivationNotice).
     reopenActivationNotice(ended);
 
     await downgradeBusinessToFree(ended.userId);

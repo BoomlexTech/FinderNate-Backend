@@ -52,3 +52,36 @@ export const sendAdminAlert = async ({ subject, title, preheader = '', intro, qu
         return { success: false, error: err?.message || 'Alert failed' };
     }
 };
+
+/**
+ * The same alert, sent at most once in [days] days for a given [key].
+ *
+ * For something that is seen again and again until a human deals with it: the
+ * iPhone app hands an unresolved purchase back at every start, and one email per
+ * start would teach the owner to ignore them. The claim lives in Redis so that a
+ * restart or a second server does not start over. If Redis cannot be asked the
+ * alert goes out anyway (a repeat is better than silence), and if the email could
+ * not be sent the claim is given back so the next occasion can try again.
+ *
+ * Never throws. Callers do not await it on a user-facing path.
+ */
+export const sendAdminAlertOnce = async (key, alert, { days = 7 } = {}) => {
+    const claimKey = `admin-alert:${key}`;
+    let redis = null;
+    let claimed = false;
+    try {
+        ({ redisClient: redis } = await import('../config/redis.config.js'));
+        claimed = (await redis.set(claimKey, '1', 'EX', days * 24 * 60 * 60, 'NX')) === 'OK';
+        if (!claimed) return { success: true, alreadySent: true };
+    } catch (err) {
+        console.warn('[admin-alert] Could not check for an earlier alert:', err?.message);
+    }
+
+    const result = await sendAdminAlert(alert);
+    if (claimed && !result?.success) {
+        try {
+            await redis.del(claimKey);
+        } catch { /* it expires on its own */ }
+    }
+    return result;
+};

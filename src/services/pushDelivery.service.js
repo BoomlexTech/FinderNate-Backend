@@ -78,7 +78,8 @@ const stringifyData = (data = {}) =>
     }, {});
 
 /**
- * Send one FCM push to one device token.
+ * The FCM message for one device token. Apart from the sending, so that what each
+ * kind of phone is told can be tested.
  *
  * Deliberately built here rather than through the generic helper in
  * firebase-admin.config.js: that helper hardcodes the Android channel to
@@ -93,13 +94,15 @@ const stringifyData = (data = {}) =>
  * the user sees nothing. With a `notification` block the OS itself posts the
  * tray notification whether or not any Dart code executes, and `data` still
  * rides along for the tap handler.
+ *
+ * [iphoneBody] replaces the text on iPhones only (Android never reads the `apns`
+ * part), so we need not know which kind of phone a token belongs to.
  */
-const sendFcmToToken = async (fcmToken, { title, body, type, data, image }) => {
-    const messaging = getMessaging();
+export const fcmMessageFor = (fcmToken, { title, body, iphoneBody, type, data, image }) => {
     const channelId = resolveChannelId(type);
     const highPriority = HIGH_PRIORITY_TYPES.has(type);
 
-    const message = {
+    return {
         token: fcmToken,
         notification: { title, body },
         data: stringifyData({ ...data, type }),
@@ -122,16 +125,17 @@ const sendFcmToToken = async (fcmToken, { title, body, type, data, image }) => {
         apns: {
             payload: {
                 aps: {
-                    alert: { title, body },
+                    alert: { title, body: iphoneBody || body },
                     sound: 'default',
                     contentAvailable: true,
                 },
             },
         },
     };
-
-    return messaging.send(message);
 };
+
+/** Send one FCM push to one device token. */
+const sendFcmToToken = async (fcmToken, payload) => getMessaging().send(fcmMessageFor(fcmToken, payload));
 
 const isDeadTokenError = (error) =>
     error?.code === 'messaging/registration-token-not-registered' ||
@@ -150,6 +154,7 @@ const isDeadTokenError = (error) =>
  * @param {object} payload
  * @param {string} payload.title   tray title
  * @param {string} payload.body    tray body
+ * @param {string} [payload.iphoneBody] tray body on iPhones, where it must differ
  * @param {string} payload.type    notification type — drives client routing AND
  *                                 the Android channel; must match the `type`
  *                                 values the clients switch on
@@ -157,7 +162,7 @@ const isDeadTokenError = (error) =>
  *                                 (senderId, postId, chatId, …)
  * @param {string} [payload.url]   website deep link, used by web-push only
  */
-export const deliverPush = async (userIds, { title, body, type, data = {}, url } = {}) => {
+export const deliverPush = async (userIds, { title, body, iphoneBody, type, data = {}, url } = {}) => {
     try {
         const ids = (Array.isArray(userIds) ? userIds : [userIds]).filter(Boolean);
         if (ids.length === 0 || !title) return;
@@ -193,6 +198,7 @@ export const deliverPush = async (userIds, { title, body, type, data = {}, url }
                 await sendFcmToToken(target.token, {
                     title: titleFor(title, target),
                     body,
+                    iphoneBody,
                     type,
                     data: { ...data, accountId: target.userId, accountUsername: target.username },
                     image,

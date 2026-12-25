@@ -46,6 +46,10 @@ const UserSchema = new mongoose.Schema({
     // Phase 4 #77: plan for regular users (no ads). A 30-day pass.
     plusUntil: { type: Date, default: null },
     plusRemindersSent: { type: [Number], default: [] },
+    // The purchases (PlatformPurchase ids) whose 30 days are in plusUntil. Changed
+    // in the same write as plusUntil, so that giving a purchase its days, or taking
+    // them back after a refund, can be repeated and still happens once.
+    plusPurchases: { type: [mongoose.Schema.Types.ObjectId], default: undefined, select: false },
     // Phase 2 #26: content categories this user wants more of (max 10).
     preferredCategories: { type: [String], default: undefined },
     // Phase 2 #10: email per category. 'digest' = one daily summary; 'off' = none.

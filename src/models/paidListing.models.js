@@ -23,6 +23,8 @@ const paidListingSchema = new mongoose.Schema({
     reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
     reviewNote: String,
     purchaseId: { type: mongoose.Schema.Types.ObjectId, ref: 'PlatformPurchase' },
+    // Paid in Apple's test environment, where nobody pays: it reaches nobody new.
+    isTest: Boolean,
     startsAt: Date,
     endsAt: { type: Date, index: true },
 }, { timestamps: true });

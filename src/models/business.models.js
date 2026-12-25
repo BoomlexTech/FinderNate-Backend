@@ -183,8 +183,10 @@ const BusinessSchema = new mongoose.Schema({
         // Q10: businesses approved before Phase 4 must complete the automatic
         // check by this date once it's available, or their posts are hidden.
         recheckDueAt: Date,
-        // #74 re-KYC: paid to unlock confirmed details for changes.
-        reKycPaidAt: Date
+        // #74 re-KYC: paid to unlock confirmed details for changes, and by which
+        // PlatformPurchase, so that one payment unlocks them once.
+        reKycPaidAt: Date,
+        reKycPurchaseId: { type: mongoose.Schema.Types.ObjectId }
     },
     // #4 Email confirmation of the business details, then locked.
     detailsConfirmation: {

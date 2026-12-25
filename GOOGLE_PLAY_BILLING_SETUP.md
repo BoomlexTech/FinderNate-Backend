@@ -213,6 +213,8 @@ ignored, so an old plan can neither flip the row back nor switch the new one off
 | Downgrade to Free (user cancels in Play) | T1 becomes `CANCELED`, paid until `expiryTime`, then `EXPIRED` | `autoRenew` false and `renewal.endsWithoutRenewal` true until the end date, then the row is ended and the business drops to Free |
 | Buys on the website while a Play plan renews | – | `create-order` answers 409 (a renewing Play plan would keep billing and flip the plan back) |
 | Buys on the website after cancelling renewal in Play | – | Allowed; the Cashfree plan takes over and the Play token is retired |
+| Buys in Play while a plan bought in the iPhone app renews | New token | 409, not acknowledged (Play refunds it after 3 days), exactly as on top of a renewing Play plan. Whether the App Store plan renews is asked of Apple |
+| Buys in the iPhone app after cancelling renewal in Play | – | Allowed; the App Store plan takes over and the Play token is retired. While the Play plan still renews, or is on hold or paused (Play is going to charge for it again), the app is refused before Apple charges. See `APPLE_IN_APP_PURCHASE_SETUP.md` |
 
 **Where an incoming Play token goes** (`activateForPlayPurchase`, in this order):
 the row's own token (refresh; a renewal re-activates) → a token whose

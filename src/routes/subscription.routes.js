@@ -9,10 +9,14 @@ import {
     verifyGooglePlayPurchase,
     syncGooglePlaySubscription,
     googlePlayNotification,
+    precheckApplePlan,
+    verifyApplePurchase,
+    syncAppleSubscription,
+    appStoreNotification,
     testUpgradeSubscription
 } from '../controllers/subscription/index.js';
 import { verifyJWT } from '../middlewares/auth.middleware.js';
-import { subscriptionSyncRateLimit } from '../middlewares/rateLimiter.middleware.js';
+import { appStoreNotificationRateLimit, subscriptionSyncRateLimit } from '../middlewares/rateLimiter.middleware.js';
 
 const router = Router();
 
@@ -24,6 +28,12 @@ router.post('/webhook', subscriptionWebhook);                    // POST /api/v1
 // in ?token= (GOOGLE_PLAY_RTDN_SECRET) inside the handler. Must stay ABOVE the
 // verifyJWT below, for the same reason the Cashfree webhook does.
 router.post('/google-play/notification', googlePlayNotification);
+
+// Public route — App Store Server Notifications (Version 2), sent by Apple, which
+// has no user session. Authenticated by Apple's signature on the message, inside
+// the handler. Must stay ABOVE the verifyJWT below as well. Limited per address,
+// because checking a signature is slow work and anybody can ask for it.
+router.post('/apple/notification', appStoreNotificationRateLimit, appStoreNotification); // POST /api/v1/subscription/apple/notification
 
 // Apply authentication middleware to all routes below
 router.use(verifyJWT);
@@ -47,6 +57,14 @@ router.post('/google-play/verify', verifyGooglePlayPurchase);    // POST /api/v1
 // after scheduling a downgrade, which Play may not announce straight away).
 // Rate limited per user because every call is a request to Google.
 router.post('/google-play/sync', subscriptionSyncRateLimit, syncGooglePlaySubscription); // POST /api/v1/subscription/google-play/sync
+
+// Apple In-App Purchase — the iPhone app's subscription path, for the same reason:
+// Apple requires its own purchases for anything unlocked inside the app. Apple
+// never takes a charge back at our request, so the app asks precheck before it
+// opens the payment sheet.
+router.post('/apple/precheck', precheckApplePlan);               // POST /api/v1/subscription/apple/precheck
+router.post('/apple/verify', verifyApplePurchase);               // POST /api/v1/subscription/apple/verify
+router.post('/apple/sync', subscriptionSyncRateLimit, syncAppleSubscription); // POST /api/v1/subscription/apple/sync
 
 // @deprecated - TEST ONLY: Upgrade subscription without payment (for testing business features)
 // This endpoint should not be used in production. Use /create-order and /verify-payment instead

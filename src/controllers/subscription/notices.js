@@ -1,15 +1,16 @@
 import Subscription from '../../models/subscription.models.js';
+import { RENEWING_SOURCES, renewsByItself } from '../../constants/subscriptionSources.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Telling a business what is happening to its plan — exactly once, and never at
 // billing's expense.
 //
-// The facts come from three places that routinely see the SAME change: Google
-// Play's notification, the app's verify call, and the nightly job (for a website
-// payment, the success-page verify call and Cashfree's webhook). Each of them
-// reaches the code that changes the plan, so that code is where a notice is
-// raised (persistActivation, persistDeactivation, refreshPlayFacts, the expiry
-// job); this file decides what is owed and sends it.
+// The facts come from three places that routinely see the SAME change: the
+// store's notification (Google Play or the App Store), the app's verify call, and
+// the nightly job (for a website payment, the success-page verify call and
+// Cashfree's webhook). Each of them reaches the code that changes the plan, so
+// that code is where a notice is raised (persistActivation, persistDeactivation,
+// refreshStoreFacts, the expiry job); this file decides what is owed and sends it.
 //
 // Two rules, both learned from billing code that already lives here:
 //
@@ -152,15 +153,16 @@ const release = (subscription, key) => track((async () => {
  * Which notices does an activation owe? Pure.
  *
  * [subscription] is the row after the write, [before] what it was just before:
- * { plan, status, entitledPlan, token, pendingPlan, pendingPlanAt }, where
- * entitledPlan is the plan the user was really entitled to (null if none).
+ * { plan, status, entitledPlan, token, appleId, pendingPlan, pendingPlanAt },
+ * where entitledPlan is the plan the user was really entitled to (null if none).
  *
- *  · Google Play. Play tells its own subscribers about their purchases and
- *    renewals, so a notice is only raised when the user's PLAN changed: a first
- *    purchase, an upgrade, a switch, a downgrade that has taken effect, or
- *    coming back after the plan ended. The same token being paid for another
- *    month is a renewal, and a renewal that arrives late (the plan was past its
- *    endDate in a grace period but the row was still active) is too.
+ *  · Google Play and the App Store. The store tells its own subscribers about
+ *    their purchases and renewals, so a notice is only raised when the user's PLAN
+ *    changed: a first purchase, an upgrade, a switch, a downgrade that has taken
+ *    effect, or coming back after the plan ended. The same subscription (Play's
+ *    token, Apple's original transaction id) being paid for another month is a
+ *    renewal, and a renewal that arrives late (the plan was past its endDate in a
+ *    grace period but the row was still active) is too.
  *  · Website (Cashfree). One paid month with no renewal, and nobody else will
  *    say anything: paying for the plan the user is already on is "extended",
  *    anything else is "now on".
@@ -171,12 +173,14 @@ const release = (subscription, key) => track((async () => {
 export const activationEvents = (subscription, before) => {
     const events = [];
 
-    if (subscription.source === 'google_play') {
+    if (renewsByItself(subscription.source)) {
+        const sameSubscription = subscription.source === 'app_store'
+            ? Boolean(before.appleId) && before.appleId === subscription.appleOriginalTransactionId
+            : Boolean(before.token) && before.token === subscription.playPurchaseToken;
         const renewal =
             before.status === 'active' &&
             before.plan === subscription.plan &&
-            Boolean(before.token) &&
-            before.token === subscription.playPurchaseToken;
+            sameSubscription;
         if (!renewal && before.entitledPlan !== subscription.plan) events.push('plan_changed');
     } else {
         events.push(before.entitledPlan === subscription.plan ? 'plan_extended' : 'plan_changed');
@@ -230,8 +234,9 @@ export const announceActivation = (subscription, before) => {
 };
 
 /**
- * An ended plan can be bought again under the SAME order id (Play reporting a
- * token that was ended too early, or a payment on hold, live again). Its "you are
+ * An ended plan can come back under the SAME order id (Play reporting a token
+ * that was ended too early or a payment on hold as live again, Apple reversing a
+ * refund). Its "you are
  * now on…" key is still on the row from the first time, so it would be swallowed;
  * the writer that ends the plan gives the key back so the second coming is news.
  * Called by persistDeactivation. Detached and best-effort like everything here.
@@ -245,20 +250,21 @@ export const reopenActivationNotice = (subscription) => {
 };
 
 /**
- * Raise what a refresh of Play's facts on an already-active row owes the user.
+ * Raise what a refresh of a store's facts on an already-active row owes the user.
  * [before] is { autoRenew, pendingPlan, pendingPlanAt } as they were before the
- * refresh, [subscription] the row after it. Called by refreshPlayFacts, which is
- * where Play switching renewal off (or scheduling a downgrade) lands, whichever
- * of the notification, the verify call or the sync endpoint saw it first.
+ * refresh, [subscription] the row after it. Called by refreshStoreFacts, which is
+ * where the store switching renewal off (or scheduling a downgrade) lands,
+ * whichever of the notification, the verify call or the sync endpoint saw it first.
  *
- * [cancelled] is whether Play reports the subscription as CANCELED. "Will not
- * renew" is only said then: autoRenew going false is read from an optional part
- * of Play's answer (`autoRenewingPlan`), and a read that merely lacks it must not
- * send a user an email telling them they cancelled.
+ * [cancelled] is whether the store says renewal was switched off (Play reports the
+ * subscription as CANCELED, Apple an autoRenewStatus of 0). "Will not renew" is
+ * only said then: autoRenew going false is read from an optional part of the
+ * answer (Play's `autoRenewingPlan`, Apple's renewal info), and a read that merely
+ * lacks it must not send a user an email telling them they cancelled.
  */
 export const announceFactChanges = (subscription, before, { cancelled }) => {
     try {
-        if (subscription.source !== 'google_play' || subscription.status !== 'active') return;
+        if (!renewsByItself(subscription.source) || subscription.status !== 'active') return;
 
         if (before.autoRenew === true && subscription.autoRenew === false) {
             if (cancelled) {
@@ -267,7 +273,7 @@ export const announceFactChanges = (subscription, before, { cancelled }) => {
                     subscriptionId: subscription._id,
                     event: 'renewal_cancelled',
                     key: KEYS.renewalCancelled(subscription),
-                    details: { plan: subscription.plan, endDate: subscription.endDate }
+                    details: { plan: subscription.plan, endDate: subscription.endDate, source: subscription.source }
                 });
             }
         } else if (before.autoRenew === false && subscription.autoRenew === true) {
@@ -311,9 +317,10 @@ const STALE_ENDING_MS = 14 * 24 * 60 * 60 * 1000;
  * ended (its plan and endDate are what the notice names). Fire-and-forget; the
  * returned promise only exists for callers that want the outcome.
  *
- * [reason] is 'on_hold' or 'paused' when Google Play ended the plan for one of
- * those (see ENDED_STATES in googlePlay.js); the wording then says so instead of
- * claiming the plan ran out. Omit it for a plan that simply ended.
+ * [reason] is 'on_hold' or 'paused' when the store ended the plan for one of
+ * those (see ENDED_STATES in googlePlay.js; the App Store's billing retry is
+ * 'on_hold', and it has no pause); the wording then says so instead of claiming
+ * the plan ran out. Omit it for a plan that simply ended.
  */
 export const announcePlanEnded = (subscription, reason) => {
     try {
@@ -323,7 +330,7 @@ export const announcePlanEnded = (subscription, reason) => {
             subscriptionId: subscription._id,
             event: 'plan_ended',
             key: KEYS.planEnded(subscription),
-            details: { plan: subscription.plan, endDate: subscription.endDate, reason }
+            details: { plan: subscription.plan, endDate: subscription.endDate, source: subscription.source, reason }
         });
     } catch (error) {
         console.warn(`[subscription-notice] plan-ended notice skipped for user ${subscription?.userId}: ${error?.message || error}`);
@@ -336,7 +343,7 @@ export const announcePlanEnded = (subscription, reason) => {
  * Resolves to dispatch's outcome. The guard keeps a stale read from sending: it
  * only goes out while the row is still active, still ends on the date it was read
  * with, and still will not renew (a legacy row has no `source`, which is why this
- * excludes Play-and-renewing rather than requiring `cashfree`).
+ * excludes store-and-renewing rather than requiring `cashfree`).
  */
 export const announceEndingSoon = (subscription, daysLeft) =>
     dispatch({
@@ -347,7 +354,7 @@ export const announceEndingSoon = (subscription, daysLeft) =>
         guard: {
             status: 'active',
             endDate: subscription.endDate,
-            $nor: [{ source: 'google_play', autoRenew: true }]
+            $nor: [{ source: { $in: RENEWING_SOURCES }, autoRenew: true }]
         },
         details: {
             plan: subscription.plan,

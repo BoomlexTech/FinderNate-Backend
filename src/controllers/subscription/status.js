@@ -13,7 +13,8 @@ import {
     tierRank
 } from '../../utils/planLimits.js';
 import { PLAY_PACKAGE_NAME } from '../../config/googlePlay.config.js';
-import { toPublicSubscription } from './activation.js';
+import { renewsByItself } from '../../constants/subscriptionSources.js';
+import { periodEnd, toPublicSubscription } from './activation.js';
 
 const toIso = (date) => (date ? new Date(date).toISOString() : null);
 
@@ -28,33 +29,46 @@ const buildPlayManageUrl = (productId) => {
 };
 
 /**
+ * Apple's own page for changing or cancelling a subscription. The same address
+ * for everybody: it opens the settings of the Apple Account on that phone.
+ */
+export const APPLE_MANAGE_URL = 'https://apps.apple.com/account/subscriptions';
+
+const manageUrlFor = (subscription) => {
+    if (subscription.source === 'google_play') return buildPlayManageUrl(subscription.playProductId);
+    if (subscription.source === 'app_store') return APPLE_MANAGE_URL;
+    return null;
+};
+
+/**
  * Everything a client needs to say what happens to the plan at the end of the
  * period, without re-deriving it from `source` and `autoRenew` (which together
  * hide two traps: legacy website rows default `autoRenew` to true although a
- * website plan never renews, and a Play row is only "ending" once Play has said
- * so). Null when there is no active subscription.
+ * website plan never renews, and a store row is only "ending" once the store has
+ * said so). Null when there is no active subscription.
  *
- *   autoRenew          true ONLY when Play will charge again. Always false for a
- *                      website (Cashfree) plan, whatever the stored flag says.
+ *   autoRenew          true ONLY when the store (Google Play or the App Store)
+ *                      will charge again. Always false for a website (Cashfree)
+ *                      plan, whatever the stored flag says.
  *   endsWithoutRenewal the plan is active and will not be renewed: always true
- *                      for Cashfree, true for Play once renewal is switched off.
- *   pendingPlan/At     a downgrade Play has scheduled for the end of the period.
- *   manageUrl          Play subscriptions only: where to cancel or change it.
+ *                      for Cashfree, true for a store plan once renewal is
+ *                      switched off.
+ *   pendingPlan/At     a downgrade the store has scheduled for the end of the period.
+ *   manageUrl          store subscriptions only: where to cancel or change it.
  */
 export const buildRenewalInfo = (subscription) => {
     if (!subscription) return null;
 
-    const isPlay = subscription.source === 'google_play';
-    const autoRenew = isPlay && subscription.autoRenew === true;
+    const autoRenew = renewsByItself(subscription.source) && subscription.autoRenew === true;
 
     return {
         source: subscription.source,
         autoRenew,
-        endsOn: toIso(subscription.endDate),
+        endsOn: toIso(periodEnd(subscription)),
         endsWithoutRenewal: !autoRenew,
         pendingPlan: subscription.pendingPlan || null,
         pendingPlanAt: toIso(subscription.pendingPlanAt),
-        manageUrl: isPlay ? buildPlayManageUrl(subscription.playProductId) : null
+        manageUrl: manageUrlFor(subscription)
     };
 };
 
@@ -107,8 +121,9 @@ export const getSubscriptionStatus = asyncHandler(async (req, res) => {
 
     res.status(200).json(
         new ApiResponse(200, {
-            // Without playPurchaseToken (a payment credential), the replay-guard
-            // history and the retired tokens: no client needs them.
+            // Without playPurchaseToken (a payment credential), Apple's id for the
+            // subscription, the replay-guard history and the retired tokens: no
+            // client needs them.
             subscription: toPublicSubscription(subscription),
             renewal: buildRenewalInfo(subscription),
             tier: subscriptionTier,

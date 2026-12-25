@@ -170,6 +170,7 @@ export const runPlusReminders = async () => {
         await notifyActivity({
             recipientId: u._id, type: 'plan_expiry',
             message: due === 0 ? 'Your Findernate Plus has ended. Renew to stay ad-free.' : `Your Findernate Plus expires in ${left} day${left === 1 ? '' : 's'}.`,
+            push: due === 0 ? { iphoneBody: 'Your Findernate Plus has ended.' } : {},
         });
         await User.updateOne({ _id: u._id }, { $addToSet: { plusRemindersSent: due } });
     }
