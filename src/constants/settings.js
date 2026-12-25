@@ -24,6 +24,8 @@ export const SETTING_KEYS = {
     CONTENT_FILTER_ALLOWED_WORDS: 'CONTENT_FILTER_ALLOWED_WORDS', // ["word", "two words"], never a reason to refuse
     // Removing the files of deleted accounts (services/accountDeletion.service.js).
     ACCOUNT_FILE_REMOVAL_ENABLED: 'ACCOUNT_FILE_REMOVAL_ENABLED', // false: they wait until it is true again
+    // Pictures for phones that cannot show AVIF (utils/bunny.js).
+    COMPAT_PICTURES_ENABLED: 'COMPAT_PICTURES_ENABLED', // false: no new ones are made
 };
 
 export const ALLOWED_SETTING_KEYS = Object.values(SETTING_KEYS);
@@ -46,6 +48,7 @@ export const SETTING_KEY_TYPES = {
     CONTENT_FILTER_EXTRA_WORDS: 'string[]',
     CONTENT_FILTER_ALLOWED_WORDS: 'string[]',
     ACCOUNT_FILE_REMOVAL_ENABLED: 'boolean',
+    COMPAT_PICTURES_ENABLED: 'boolean',
 };
 
 /** Lists that may be saved empty, so that the last word can be taken off again. */

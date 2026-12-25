@@ -33,7 +33,7 @@ import { redisClient } from '../config/redis.config.js';
 import { issuedKey } from '../controllers/draft.controllers.js';
 import { sendAdminAlert } from '../utils/adminAlert.utils.js';
 import { getSettingValue } from '../utils/appSettings.utils.js';
-import { deleteFromBunny, storedFilesIn } from '../utils/bunny.js';
+import { deleteFromBunny, isTwinLeftBehind, storedFilesIn } from '../utils/bunny.js';
 
 /**
  * What goes with an account besides the rows deleteAccount lists itself
@@ -42,7 +42,9 @@ import { deleteFromBunny, storedFilesIn } from '../utils/bunny.js';
  *
  * Files are not removed while the person waits. The links are written to a queue
  * before the rows that hold them are deleted, and removeDueFiles works through it
- * (jobs/fileRemoval.job.js), again and again if the storage does not answer.
+ * (jobs/fileRemoval.job.js), again and again if the storage does not answer. The
+ * version of a picture for older phones is not on the list: deleteFromBunny removes
+ * it together with the picture.
  *
  * One rule decides about every file: it is only removed when nothing links to it
  * any more. So whatever somebody else still uses stays, without anybody having to
@@ -287,12 +289,13 @@ export const removeDueFiles = async ({ remove = deleteFromBunny, send = sendAdmi
         }
         for (const row of batch) {
             const [name] = storedFilesIn(row.url).keys();
-            if (used.has(name)) {
-                await lookAgainLater(row);
-                done.stillUsed += 1;
-                continue;
-            }
             try {
+                // A version for older phones never outlives its picture, whatever still links to that.
+                if (used.has(name) && !(await isTwinLeftBehind(row.url))) {
+                    await lookAgainLater(row);
+                    done.stillUsed += 1;
+                    continue;
+                }
                 // Without its name nobody can tell whether it is still used.
                 if (!name) throw new Error('The address of the storage has changed since');
                 for (const link of withFirstVersion(row.url, name)) await remove(link);

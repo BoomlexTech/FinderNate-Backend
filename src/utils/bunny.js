@@ -1,9 +1,15 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
+import http from 'node:http';
+import https from 'node:https';
 import axios from 'axios';
 import sharp from 'sharp';
 import { v4 as uuidv4 } from 'uuid';
+import FileRemoval from '../models/fileRemoval.models.js';
+import { POST_MEDIA_LIMITS_MB } from '../constants/uploadLimits.js';
+import { getSettingValue } from './appSettings.utils.js';
+import { largestInsideHeif, openUploadedPicture } from './uploadedPicture.js';
 
 const BUNNY_CONFIG = {
     storageZoneName: process.env.BUNNY_STORAGE_ZONE_NAME,
@@ -181,6 +187,7 @@ const generateFilePath = (folder = "posts", originalName = null, fileType = null
 
     return `${folder}/${timestamp}-${uuid}.${extension}`;
 };
+const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 
 // ── ORIGINAL getFileType — unchanged for image/video detection ───────────────
 const getFileType = (buffer, originalName = null) => {
@@ -269,7 +276,7 @@ const getFileTypeFromHint = (mimeType) => ({
 
 // ── Web image optimization: convert to AVIF before storage ───────────────────
 // Source formats we re-encode. GIF is excluded (animation would be flattened),
-// AVIF is excluded (already converted), SVG never reaches here (no signature).
+// AVIF is excluded (already converted), SVG is never opened (uploadedPicture.js).
 const AVIF_CONVERTIBLE = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 // Folders whose files must stay byte-identical originals (KYC/legal docs).
@@ -287,11 +294,10 @@ const AVIF_EFFORT = 4;             // encode-speed/size tradeoff (0-9)
  */
 export const convertImageForWeb = async (buffer) => {
     try {
-        const image = sharp(buffer, { failOn: 'none' });
+        const { image, info } = await openUploadedPicture(buffer);
         // Animated inputs (animated WebP) would be flattened to their first
         // frame — keep those as-is, same policy as GIF.
-        const metadata = await image.metadata();
-        if (metadata.pages && metadata.pages > 1) return null;
+        if (info.pages && info.pages > 1) return null;
 
         return await image
             .rotate() // apply EXIF orientation, since metadata is stripped
@@ -309,6 +315,153 @@ export const convertImageForWeb = async (buffer) => {
         console.error('AVIF conversion failed, storing original:', error.message);
         return null;
     }
+};
+
+// ── Pictures for older phones ────────────────────────────────────────────────
+// iPhones before iOS 16 and Android phones before Android 12 cannot show AVIF. So
+// every AVIF picture can have a twin that they can show, next to it in storage:
+// "posts/1.avif" -> "posts/1.compat.webp". Those phones ask for it by that name.
+// Everything else, the database included, only knows the AVIF.
+//
+// An upload makes the twin of its picture. Where one is missing, because the
+// picture is older, came as AVIF or something went wrong, it is made when a phone
+// asks for it (services/compatPicture.service.js).
+
+const COMPAT_MAX_DIMENSION = 1280;
+const COMPAT_QUALITY = 75;
+
+// Our own pictures are far below these two. But one that was uploaded as AVIF is
+// stored as it came, and reading a picture takes about 25 bytes of memory per
+// pixel: 300 MB for a photo of 12 megapixels.
+const COMPAT_MAX_INPUT_PIXELS = 13 * 1000 * 1000;
+const COMPAT_MAX_INPUT_BYTES = POST_MEDIA_LIMITS_MB.image * 1024 * 1024;
+
+const COMPAT_CONVERT_SECONDS = 10;
+const COMPAT_READ_TIMEOUT_MS = 10 * 1000;
+const COMPAT_WRITE_TIMEOUT_MS = 30 * 1000;
+
+const AVIF_PATH = new RegExp(`^([\\w-]+)/\\d{13}-${UUID}\\.avif$`);
+
+/** Where the twin of a picture is stored. Null for anything but an AVIF picture of ours. */
+export const compatPathOf = (filePath) => {
+    const folder = AVIF_PATH.exec(filePath)?.[1];
+    return folder && !AVIF_SKIP_FOLDERS.has(folder) ? filePath.replace(/avif$/, 'compat.webp') : null;
+};
+
+/**
+ * The path in storage of an AVIF picture of ours, from its address. Null for every
+ * other address: only our own CDN counts, and only names that generateFilePath
+ * gives out.
+ */
+export const avifPathOf = (url) => {
+    const cdn = `${BUNNY_CONFIG.cdnUrl}/`;
+    if (typeof url !== 'string' || !cdn.startsWith('https://') || !url.startsWith(cdn)) return null;
+    const filePath = url.slice(cdn.length).split('?')[0];
+    return compatPathOf(filePath) ? filePath : null;
+};
+
+/** False while an admin has switched off that twins are made. Those there are stay. */
+export const compatPicturesAreMade = async () =>
+    (await getSettingValue('COMPAT_PICTURES_ENABLED', true)) !== false;
+
+/** The twin of an AVIF picture. Throws when the picture cannot be read. */
+export const convertForOlderPhones = async (avif) => {
+    // Anybody can call a file "x.avif". Only a real one gets to the decoder. getFileType
+    // does not look at the first four bytes, and with "<!--" there a drawing (SVG) passes
+    // for an AVIF: a small program that can take all the memory and time there is, and no
+    // limit below holds for it. In an AVIF they are the length of its short first part.
+    if (getFileType(avif).mimeType !== 'image/avif' || avif.readUInt16BE(0) !== 0) throw new Error('Not an AVIF picture');
+    if (largestInsideHeif(avif) > COMPAT_MAX_INPUT_PIXELS) throw new Error('Picture too large');
+    return await sharp(avif, { limitInputPixels: COMPAT_MAX_INPUT_PIXELS })
+        .timeout({ seconds: COMPAT_CONVERT_SECONDS })
+        .resize({
+            width: COMPAT_MAX_DIMENSION,
+            height: COMPAT_MAX_DIMENSION,
+            fit: 'inside',
+            withoutEnlargement: true,
+        })
+        .webp({ quality: COMPAT_QUALITY })
+        .toBuffer();
+};
+
+// Bunny takes 100 connections at once from one address, which is all of this server,
+// and refuses whatever comes on top (429), uploads as well. Anybody may ask for
+// pictures, so that gets only a part of them, and waits when those are in use.
+const COMPAT_CONNECTIONS = { keepAlive: true, timeout: 5000, maxSockets: 30 };
+const compatAgents = { httpAgent: new http.Agent(COMPAT_CONNECTIONS), httpsAgent: new https.Agent(COMPAT_CONNECTIONS) };
+
+// From the storage itself, never from the CDN: that goes on showing a picture for
+// a while after it was deleted, and then it would get a new twin.
+const askStorage = (filePath, options) => axios.get(`${BUNNY_CONFIG.storageApiUrl}/${filePath}`, {
+    ...compatAgents,
+    headers: { 'AccessKey': BUNNY_CONFIG.accessKey },
+    maxRedirects: 0,
+    signal: AbortSignal.timeout(COMPAT_READ_TIMEOUT_MS),
+    ...options,
+});
+
+/** A picture or a twin from storage. Null when it is not there, or larger than any picture people can upload. */
+export const readStoredPicture = async (filePath) => {
+    try {
+        return (await askStorage(filePath, { responseType: 'arraybuffer', maxContentLength: COMPAT_MAX_INPUT_BYTES })).data;
+    } catch (error) {
+        if (error.response?.status === 404 || /maxContentLength/.test(error.message)) return null;
+        throw error;
+    }
+};
+
+/** Whether a file is in storage. The answer's first line says so; the file itself is not read. */
+export const isStored = async (filePath) => {
+    const { status, data } = await askStorage(filePath, { responseType: 'stream', validateStatus: null });
+    data.destroy();
+    if (status !== 200 && status !== 404) throw new Error(`The storage answered ${status}`);
+    return status === 200;
+};
+
+/** Whether [url] is the address of a twin whose picture is no longer in storage. */
+export const isTwinLeftBehind = async (url) => url.endsWith('.compat.webp') &&
+    !(await isStored(url.replace(`${BUNNY_CONFIG.cdnUrl}/`, '').replace(/compat\.webp$/, 'avif')));
+
+/**
+ * Puts a twin on the list of the job that removes files
+ * (services/accountDeletion.service.js). Ten minutes from now, which is longer than
+ * storeCompatPicture can take, the job deletes the twin, unless its picture is still
+ * there and something links to it.
+ */
+const noteForRemoval = (compatPath) => FileRemoval.create({
+    url: `${BUNNY_CONFIG.cdnUrl}/${compatPath}`,
+    nextAttemptAt: new Date(Date.now() + 10 * 60 * 1000),
+});
+
+/**
+ * Stores the twin of a picture.
+ *
+ * The picture may be deleted while its twin is on the way, and then the twin must
+ * not stay behind: people are promised that their files go with their account. So
+ * deleteFromBunny deletes the picture first and the twin second, and here the
+ * picture is looked for once more after its twin was stored. Whichever of the two
+ * comes last takes the twin away.
+ *
+ * The note is for the case that this does not get to its end, because the storage
+ * does not answer or the server is stopped.
+ */
+export const storeCompatPicture = async (filePath, webp) => {
+    const compatPath = compatPathOf(filePath);
+    const note = await noteForRemoval(compatPath);
+    await axios.put(`${BUNNY_CONFIG.storageApiUrl}/${compatPath}`, webp, {
+        headers: {
+            'AccessKey': BUNNY_CONFIG.accessKey,
+            'Content-Type': 'image/webp',
+            'Content-Length': webp.length,
+        },
+        signal: AbortSignal.timeout(COMPAT_WRITE_TIMEOUT_MS),
+    });
+    if (!(await isStored(filePath))) await deleteStored(compatPath);
+    await FileRemoval.deleteOne({ _id: note._id });
+};
+
+const storeCompatOfUpload = async (filePath, avif) => {
+    if (await compatPicturesAreMade()) await storeCompatPicture(filePath, await convertForOlderPhones(avif));
 };
 
 // ── Upload buffer to Bunny.net ───────────────────────────────────────────────
@@ -369,6 +522,15 @@ export const uploadBufferToBunny = async (fileBuffer, folder = "posts", original
             throw new Error(`Upload failed with status: ${response.status}`);
         }
 
+        // Not awaited: whoever uploads neither waits for the twin nor fails with it.
+        // Only for a picture that was converted here. One that came as AVIF can be of
+        // any size, so its twin is made when a phone asks, where two at a time is the limit.
+        if (uploadBuffer !== fileBuffer && compatPathOf(filePath)) {
+            storeCompatOfUpload(filePath, uploadBuffer).catch((error) => {
+                console.warn(`[compat-picture] none for ${filePath} yet: ${error.message}`);
+            });
+        }
+
         const cdnUrl = `${BUNNY_CONFIG.cdnUrl}/${filePath}`;
 
         let thumbnailUrl = null;
@@ -408,6 +570,20 @@ export const uploadBufferToBunny = async (fileBuffer, folder = "posts", original
 // whoever waits for it, for good.
 const DELETE_TIMEOUT_MS = 30 * 1000;
 
+/** Deletes one file from the storage zone. That it is not there is no error. */
+const deleteStored = async (filePath) => {
+    try {
+        const response = await axios.delete(`${BUNNY_CONFIG.storageApiUrl}/${filePath}`, {
+            headers: { 'AccessKey': BUNNY_CONFIG.accessKey },
+            timeout: DELETE_TIMEOUT_MS,
+        });
+        return response.status === 200 ? 'ok' : 'not_found';
+    } catch (error) {
+        if (error.response?.status === 404) return 'not_found';
+        throw error;
+    }
+};
+
 export const deleteFromBunny = async (url) => {
     try {
         // Stream videos do not live in the storage zone, so the storage DELETE
@@ -432,25 +608,27 @@ export const deleteFromBunny = async (url) => {
 
         validateConfig();
         const filePath = url.replace(`${BUNNY_CONFIG.cdnUrl}/`, '').split('?')[0];
-        const response = await axios.delete(`${BUNNY_CONFIG.storageApiUrl}/${filePath}`, {
-            headers: { 'AccessKey': BUNNY_CONFIG.accessKey },
-            timeout: DELETE_TIMEOUT_MS,
-        });
-        return { success: true, result: response.status === 200 ? 'ok' : 'not_found', url };
+        const result = await deleteStored(filePath);
+        // The twin for older phones goes too, and in this order: see storeCompatPicture.
+        const compatPath = compatPathOf(filePath);
+        if (compatPath) await deleteStored(compatPath).catch(() => noteForRemoval(compatPath));
+        return { success: true, result, url };
     } catch (error) {
-        if (error.response && error.response.status === 404) {
-            return { success: true, result: 'not_found', url };
-        }
         throw new Error(`Failed to delete from Bunny.net: ${error.message}`);
     }
 };
 
 export const deleteMultipleFromBunny = async (urls) => {
     const results = [];
+    // Most lists have every picture twice, as "x.avif" and as "x.avif?width=300". That
+    // is one file, and somebody who empties their bin waits for every request.
+    const gone = new Set();
     for (const url of urls) {
         try {
-            const result = await deleteFromBunny(url);
-            results.push({ url, success: true, result: result.result });
+            const file = url.split('?')[0];
+            const result = gone.has(file) ? 'not_found' : (await deleteFromBunny(url)).result;
+            gone.add(file);
+            results.push({ url, success: true, result });
         } catch (error) {
             results.push({ url, success: false, error: error.message });
         }
@@ -465,13 +643,12 @@ export const deleteMultipleFromBunny = async (urls) => {
 
 export const isBunnyUrl = (url) => url && url.includes(BUNNY_CONFIG.cdnUrl);
 
-const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const literally = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const storedFile = (ending) => new RegExp([
     BUNNY_CONFIG.cdnUrl && `${literally(BUNNY_CONFIG.cdnUrl)}/(?:[\\w-]+/)+(?<name>\\d{13}-${UUID})\\.${ending}`,
     STREAM_CONFIG.cdnHost && `https://${literally(STREAM_CONFIG.cdnHost)}/(?<guid>${UUID})`,
 ].filter(Boolean).join('|') || '(?!)', 'g');
-const FILE_IN_TEXT = storedFile('[\\w-]*');
+const FILE_IN_TEXT = storedFile('(?:compat\\.webp|[\\w-]*)');
 // generateFilePath takes over whatever follows the last dot of a file's name, and
 // that can be all of it: "….Aadhaar card", "….pdf (1)". Without %, which a storage
 // could read as another path.
@@ -487,9 +664,12 @@ const FILE_ALONE = storedFile('[^"?#%\\\\/]+');
  *
  * [alone]: the texts in [value] are nothing but links, so everything up to the end
  * belongs to the name.
+ *
+ * A link to the twin for older phones counts as one to its picture.
  */
 export const storedFilesIn = (value, { alone = false } = {}) => new Map(
-    [...JSON.stringify(value ?? null).matchAll(alone ? FILE_ALONE : FILE_IN_TEXT)].map(({ 0: link, groups }) => [groups.name || groups.guid, link])
+    [...JSON.stringify(value ?? null).matchAll(alone ? FILE_ALONE : FILE_IN_TEXT)]
+        .map(({ 0: link, groups }) => [groups.name || groups.guid, link.replace(/\.compat\.webp$/, '.avif')])
 );
 
 export const generateOptimizedImageUrl = (url, options = {}) => {

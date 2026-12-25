@@ -52,6 +52,9 @@ const video = () => { const guid = uuid(); storage.add(guid); return `https://${
 const still = (url) => url.replace('play_720p.mp4', 'thumbnail.jpg');
 const nameOf = (url) => (url.includes(STREAM) ? url.split('/')[3] : url.replace(`${CDN}/`, '').split('?')[0]);
 const exists = (url) => storage.has(nameOf(url));
+/** The version of an AVIF picture for older phones, next to it in the storage. */
+const twinOf = (url) => url.replace(/avif$/, 'compat.webp');
+const picturesIn = (urls) => Object.values(urls).filter((url) => url.endsWith('.avif'));
 
 before(offline);
 beforeEach(() => {
@@ -218,6 +221,9 @@ test('all the files of an account go, and none of anybody else', async () => {
     message(ME, chat, { message: `look: ${kept.ravisDocument} and ${CDN}/documents/` });
 
     assert.equal(storage.size, Object.keys(mine).length + Object.keys(kept).length);
+    // Each picture has its version for older phones, which no row knows about.
+    for (const url of picturesIn({ ...mine, ...kept })) storage.add(nameOf(twinOf(url)));
+    assert.ok(picturesIn(mine).length >= 15 && picturesIn(kept).length >= 6);
     const out = await deleteMe();
     assert.equal(out.status, 200, out.error?.message);
     assert.deepEqual(asked, [], 'nobody waits for the storage');
@@ -228,8 +234,10 @@ test('all the files of an account go, and none of anybody else', async () => {
     await workFor(6 * 60 * MINUTE);
     assert.deepEqual(Object.keys(mine).filter((what) => exists(mine[what])), []);
     assert.deepEqual(Object.keys(kept).filter((what) => !exists(kept[what])), []);
+    assert.deepEqual(picturesIn(mine).filter((url) => exists(twinOf(url))), []);
+    assert.deepEqual(picturesIn(kept).filter((url) => !exists(twinOf(url))), []);
     // Every request was for one file, never for a folder.
-    for (const url of asked) assert.match(url, /^https:\/\/(storage\.test\/zone\/[\w-]+\/1790000000000-[\w-]{36}\.\w+|video\.bunnycdn\.com\/library\/lib\/videos\/[\w-]{36})$/);
+    for (const url of asked) assert.match(url, /^https:\/\/(storage\.test\/zone\/[\w-]+\/1790000000000-[\w-]{36}(\.compat)?\.\w+|video\.bunnycdn\.com\/library\/lib\/videos\/[\w-]{36})$/);
 
     // Ravi still has the sound, but no longer the name and the picture.
     const { artist, coverUrl, audioUrl } = db.Post.one({ _id: ravisPost._id }).music;
@@ -280,25 +288,26 @@ test('the picture of a post they reposted is not on the list at all', async () =
 
 test('a picture from before the conversion of July 2026 goes with its first version', async () => {
     const [old, now] = [`posts/1760000000000-${uuid()}`, `posts/1790000000000-${uuid()}`];
-    for (const name of [`${old}.avif`, `${old}.png`, `${now}.avif`]) storage.add(name);
+    for (const name of [`${old}.avif`, `${old}.png`, `${old}.compat.webp`, `${now}.avif`, `${now}.compat.webp`]) storage.add(name);
     post(ME, { media: [image(`${CDN}/${old}.avif`), image(`${CDN}/${now}.avif`)] });
     await deleteMe();
     assert.deepEqual(await workFor(60 * MINUTE), { removed: 2, stillUsed: 0, failed: 0 });
     assert.equal(storage.size, 0);
-    assert.equal(asked.filter((url) => url.includes(now)).length, 1);
-    assert.equal(asked.filter((url) => url.includes(old)).length, 5);
+    // The picture, its version for older phones, and four endings the first one may have had.
+    assert.equal(asked.filter((url) => url.includes(now)).length, 2);
+    assert.equal(asked.filter((url) => url.includes(old)).length, 6);
 });
 
 test('a file whose name had no usual ending goes as well', async () => {
     // What a phone or a person calls a file is stored behind its last dot, or as a whole.
     mock.method(axios, 'put', async (url) => { storage.add(url.replace('https://storage.test/zone/', '')); return { status: 201 }; });
     const documents = [];
-    for (const name of ['Aadhaar card', 'image:1000023', 'आधार', 'scan.pdf (1)', 'licence.pdf']) {
+    for (const name of ['Aadhaar card', 'image:1000023', 'आधार', 'scan.pdf (1)', 'licence.pdf', 'printer.compat']) {
         const { secure_url: documentUrl } = await uploadBufferToBunny(Buffer.from('%PDF-1.4 x'), 'documents', name);
         documents.push({ documentType: 'gst_certificate', documentName: name, documentUrl });
     }
     db.Business.add({ userId: ME, businessName: 'Asha Sarees', documents });
-    assert.equal(storage.size, 5);
+    assert.equal(storage.size, 6);
     await deleteMe();
     await workFor(2 * 60 * MINUTE);
     assert.deepEqual([...storage], []);
@@ -529,7 +538,8 @@ test('two servers at once, and one that is stopped half way', async () => {
     mock.timers.tick(11 * MINUTE);
     const both = await Promise.all([removeDueFiles({ send }), removeDueFiles({ send })]);
     assert.equal(both[0].removed + both[1].removed, 120);
-    assert.equal(asked.length, 120, 'no file is asked for twice');
+    assert.equal(asked.length, 240, 'each picture and its version for older phones');
+    assert.equal(new Set(asked).size, 240, 'no file is asked for twice');
 
     // Stopped after it took the file, before it removed it.
     const url = file();

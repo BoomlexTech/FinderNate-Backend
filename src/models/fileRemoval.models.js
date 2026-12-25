@@ -5,6 +5,10 @@ import mongoose from 'mongoose';
  * written down before the account's rows are deleted, because afterwards nothing
  * knows the link any more, and it is gone when the file is
  * (services/accountDeletion.service.js). It does not say whose file it was.
+ *
+ * Also, for a moment, every version for older phones that is being stored: if that
+ * is interrupted while its picture is deleted, the version must not be left behind
+ * (storeCompatPicture in utils/bunny.js).
  */
 const FileRemovalSchema = new mongoose.Schema({
     url: { type: String, required: true },

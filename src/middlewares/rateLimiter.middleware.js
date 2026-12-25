@@ -379,6 +379,27 @@ export const feedbackRateLimit = rateLimit({
     store: new RedisStore({ prefix: "rl:feedback:", windowMs: 60 * 60 * 1000 })
 });
 
+// GET /media/compat: a picture for phones that cannot show AVIF. Such a phone asks
+// here for every picture that nobody with such a phone has seen before: 20 to 40 when
+// the app opens, up to ten at the same time. Public, so keyed by IP, and a mobile
+// operator can have thousands of people behind one address. Whoever is refused sees
+// an empty box, so there is room for 30 phones that open the app in the same minute.
+// This only stops a script. What bounds the work is that a picture is converted once,
+// and two at a time (services/compatPicture.service.js). Fails open.
+export const compatPictureRateLimit = rateLimit({
+    windowMs: 60 * 1000, // 1 minute
+    max: 1200,
+    message: {
+        error: 'Too many pictures at once. Please wait a minute and try again.',
+        retryAfter: 60
+    },
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: (req) => req.method === 'OPTIONS',
+    passOnStoreError: true,
+    store: new RedisStore({ prefix: 'rl:compatpic:', windowMs: 60 * 1000 })
+});
+
 // POST /client-errors (device audit, 21 Dec 2026): website error reports.
 // Public, so keyed by IP. A page reports at most a few errors and repeats are
 // grouped, so 30 per 10 minutes covers a real visitor (or a shared office

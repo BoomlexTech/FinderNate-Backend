@@ -2,7 +2,8 @@
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
-import { uploadBufferToBunny, isBunnyUrl, isStreamUrl } from "../utils/bunny.js";
+import { uploadBufferToBunny, isBunnyUrl, isStreamUrl, avifPathOf } from "../utils/bunny.js";
+import { compatPicture } from "../services/compatPicture.service.js";
 import { User } from "../models/user.models.js";
 import Post from "../models/userPost.models.js";
 import Reel from "../models/reels.models.js";
@@ -448,10 +449,26 @@ const getMediaInfo = asyncHandler(async (req, res) => {
     }
 });
 
+// GET /media/compat?url=<address of an AVIF picture of ours>: the same picture as
+// WebP. The picture behind an address never changes, so a phone may keep it.
+const getCompatPicture = asyncHandler(async (req, res) => {
+    const filePath = avifPathOf(req.query.url);
+    if (!filePath) {
+        throw new ApiError(400, "This is not the address of an AVIF picture of ours");
+    }
+
+    const picture = await compatPicture(filePath);
+    return res
+        .status(200)
+        .set({ "Content-Type": "image/webp", "Cache-Control": "public, max-age=31536000, immutable" })
+        .send(picture);
+});
+
 export {
     uploadSingleMedia,
     uploadMultipleMedia,
     deleteMedia,
     deleteMultipleMedia,
     getMediaInfo,
+    getCompatPicture,
 };

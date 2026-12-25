@@ -1,5 +1,6 @@
 import sharp from 'sharp';
 import { parseHexColor } from './phase5.rules.js';
+import { openUploadedPicture } from './uploadedPicture.js';
 
 /**
  * The photo enhancer's image work (Phase 5 #35). Free, runs on this server:
@@ -24,7 +25,8 @@ export const luminanceOf = (stats) => {
 
 /** Lighting fix + sharpening. Returns { buffer, width, height, format: 'jpeg' }. */
 export const enhanceLocally = async (input) => {
-    const base = sharp(input, { failOn: 'none' }).rotate().resize({ width: MAX_EDGE, height: MAX_EDGE, fit: 'inside', withoutEnlargement: true });
+    const { image } = await openUploadedPicture(input);
+    const base = image.rotate().resize({ width: MAX_EDGE, height: MAX_EDGE, fit: 'inside', withoutEnlargement: true });
     const prepared = await base.toBuffer();
     const stats = await sharp(prepared).resize(256, 256, { fit: 'inside' }).stats();
     const lift = brightnessLift(luminanceOf(stats));
@@ -53,4 +55,4 @@ export const placeOnBackground = async (pngBuffer, background = '#ffffff') => {
 
 /** Size-limits an upload before it is sent to the background-removal service. */
 export const prepareForCutout = async (input) =>
-    sharp(input, { failOn: 'none' }).rotate().resize({ width: MAX_EDGE, height: MAX_EDGE, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 92 }).toBuffer();
+    (await openUploadedPicture(input)).image.rotate().resize({ width: MAX_EDGE, height: MAX_EDGE, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 92 }).toBuffer();
