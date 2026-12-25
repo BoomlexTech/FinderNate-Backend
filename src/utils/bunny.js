@@ -301,7 +301,9 @@ export const convertImageForWeb = async (buffer) => {
                 fit: 'inside',
                 withoutEnlargement: true,
             })
-            .avif({ quality: AVIF_QUALITY, effort: AVIF_EFFORT })
+            // 'ssim' is what sharp used before version 0.35. Its new default ('iq')
+            // makes photos up to half as large again at the same quality number.
+            .avif({ quality: AVIF_QUALITY, effort: AVIF_EFFORT, tune: 'ssim' })
             .toBuffer();
     } catch (error) {
         console.error('AVIF conversion failed, storing original:', error.message);

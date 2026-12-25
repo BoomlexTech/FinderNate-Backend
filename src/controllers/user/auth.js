@@ -163,7 +163,16 @@ const registerUser = asyncHandler(async (req, res) => {
 
     await assertTextAllowed('sign-up', { username: normalizedUsername, fullName });
 
-    const normalizedEmail = String(email).trim().toLowerCase();
+    const normalizedEmail = normalizeEmail(email);
+    //* One address. The mail server reads a comma or a semicolon as the start of
+    //* the next one, so without this a list typed here had our code sent to
+    //* everybody on it. The length comes first: no address is longer than 254.
+    if (normalizedEmail.length > 254 || !/^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]{2,}$/.test(normalizedEmail)) {
+        throw new ApiError(400, "Please enter a valid email address", [
+            { field: "email", message: "Please enter a valid email address" }
+        ]);
+    }
+
     //* One canonical shape for phone numbers. The web sent countryCode+number
     //* and the app sent the bare national number, so the same person signing
     //* up on both created two records.

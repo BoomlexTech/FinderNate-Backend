@@ -119,6 +119,19 @@ test('nobody else can put their password behind a code that is already on its wa
     assert.equal(await account.isPasswordCorrect('Secret123'), true);
 });
 
+test('the code goes to one address, never to a list', async () => {
+    for (const email of ['a@example.test,b@example.test', 'a@example.test; b@example.test', 'a@example.test b@example.test',
+        '"A" <a@example.test>', 'asha', 'asha@example', `${'a'.repeat(250)}@example.test`, `a@${'.'.repeat(200000)}@`]) {
+        const refused = await run(registerUser, { body: form({ email }) });
+        assert.equal(refused.error?.statusCode ?? refused.status, 400, email.slice(0, 40));
+    }
+    assert.equal(mails.length, 0);
+    assert.equal(db.TempUser.rows.length, 0);
+
+    await run(registerUser, { body: form({ email: ' Asha.Rao+shop@mail.example.co.in ' }) });
+    assert.deepEqual(mails.map((m) => m.to), ['asha.rao+shop@mail.example.co.in']);
+});
+
 test('a code by SMS still needs a number', async () => {
     const without = await run(registerUser, { body: form({ otpMethod: 'phone' }) });
     assert.equal(without.status, 400);

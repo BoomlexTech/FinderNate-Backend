@@ -54,8 +54,16 @@ const SMTP_PORT = Number(process.env.EMAIL_PORT) || 465;
 
 // The address mail is sent AS. Defaults to the authenticating mailbox, but can
 // differ when the SMTP account is allowed to send on behalf of another address.
-const FROM_ADDRESS = process.env.EMAIL_FROM?.trim() || process.env.EMAIL_USER;
-const FROM_NAME = process.env.EMAIL_FROM_NAME?.trim() || 'FinderNate';
+//
+// These settings are typed by hand on the server, and one of them has held the
+// wrong thing before (EMAIL_HOST above). Quotes around the address, a semicolon
+// after it or a second address can make the mail package refuse EVERY email,
+// sign-up codes included (nodemailer 11 does). So only the address itself is taken
+// out of the setting, and the name goes without the characters that would end it
+// early.
+const addressIn = (setting) => String(setting ?? '').match(/[^\s<>"'`,;:()[\]\\]+@[^\s<>"'`,;:()[\]\\]+/)?.[0];
+const FROM_ADDRESS = addressIn(process.env.EMAIL_FROM) || addressIn(process.env.EMAIL_USER) || process.env.EMAIL_USER;
+const FROM_NAME = (process.env.EMAIL_FROM_NAME ?? '').replace(/["\\\r\n]/g, '').trim() || 'FinderNate';
 
 // `text` is optional but strongly preferred: an HTML-only message is a spam
 // signal at Gmail and Outlook, and this deployment is already fighting a
