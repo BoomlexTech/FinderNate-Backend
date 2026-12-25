@@ -4,7 +4,7 @@
   "main": "src/index.js",
   "type": "module",
   "engines": {
-    "node": ">=18.17.0",
+    "node": "26.x",
     "npm": ">=8.0.0"
   },
   "scripts": {
