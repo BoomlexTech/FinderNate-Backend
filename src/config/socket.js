@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import { User } from '../models/user.models.js';
 import { redisPubSub, redisPublisher, redisClient } from './redis.config.js';
 import mongoose from 'mongoose';
+import { replaceRingOnIphones } from '../services/callPush.service.js';
 
 // How long a user may be gone before their active calls are torn down. Mobile
 // clients disconnect constantly (screen lock, network handoff, backgrounding)
@@ -1000,10 +1001,15 @@ class SocketManager {
         try {
             const Call = (await import('../models/call.models.js')).default;
 
-            // Find all active calls where this user is a participant
+            // Find all active calls where this user is a participant. Not one that is
+            // still ringing for them: the push rings a phone that is locked and has no
+            // connection. If nobody answers, the sweep in call.controllers.js closes it.
             const activeCalls = await Call.find({
                 participants: userId,
-                status: { $in: ['initiated', 'ringing', 'connecting', 'active'] }
+                $or: [
+                    { status: { $in: ['connecting', 'active'] } },
+                    { status: { $in: ['initiated', 'ringing'] }, initiator: userId }
+                ]
             }).select('_id participants'); // Only get IDs for efficiency
 
             if (activeCalls.length === 0) {
@@ -1013,6 +1019,7 @@ class SocketManager {
             for (const call of activeCalls) {
                 const callId = call._id;
                 const session = await mongoose.startSession();
+                let wasRinging = false;
 
                 try {
                     await session.withTransaction(async () => {
@@ -1028,6 +1035,8 @@ class SocketManager {
                         if (['ended', 'declined', 'missed', 'failed'].includes(callToUpdate.status)) {
                             return;
                         }
+
+                        wasRinging = !callToUpdate.startedAt;
 
                         // Update call status - following same pattern as endCall controller
                         callToUpdate.status = 'ended';
@@ -1066,6 +1075,12 @@ class SocketManager {
                     // Skip notification if call is not in ended state (might have been ended by another process)
                     if (populatedCall.status !== 'ended') {
                         continue;
+                    }
+
+                    // An iPhone that is not open still says "Incoming call".
+                    if (wasRinging) {
+                        replaceRingOnIphones(populatedCall, 'missed')
+                            .catch(err => console.error('Call over push failed:', err?.message || err));
                     }
 
                     // Get other participants (excluding the disconnected user)

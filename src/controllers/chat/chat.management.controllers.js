@@ -10,6 +10,7 @@ import { safeEmitToChat, safeEmitToUser, checkFollowStatus, assertNotBlockedInCh
 import { roleOf, effectiveOwnerId, checkGroupPermission, notExpiredFilter, previewLabel, joinedAtOf, MAX_GROUP_MEMBERS } from '../../utils/chatRoles.rules.js';
 import { postSystemMessage } from '../../utils/chatSystem.utils.js';
 import { MAX_PINNED_CHATS, pinFieldsFor } from '../../utils/chatPin.utils.js';
+import { assertTextAllowed } from '../../utils/contentFilter.utils.js';
 
 export const createChat = asyncHandler(async (req, res) => {
     const currentUserId = req.user._id;
@@ -145,6 +146,7 @@ export const createChat = asyncHandler(async (req, res) => {
         if (validParticipants.length > MAX_GROUP_MEMBERS) {
             throw new ApiError(400, `Groups can have up to ${MAX_GROUP_MEMBERS} members`);
         }
+        await assertTextAllowed('group', { groupName, groupDescription });
         chatData.groupName = groupName;
         chatData.groupDescription = groupDescription;
         chatData.admins = [currentUserId];

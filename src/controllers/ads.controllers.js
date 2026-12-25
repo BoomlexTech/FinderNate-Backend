@@ -12,6 +12,7 @@ import { notifyActivity } from '../utils/activityNotify.utils.js';
 import { AD_TYPES, adPrice, adStatusAt, istDay, pickAds, validateAdCta } from '../utils/phase4.rules.js';
 import { gstPercent, playProducts } from './platformPayments.controllers.js';
 import { withProtocol } from '../utils/socialLinks.utils.js';
+import { assertTextAllowed } from '../utils/contentFilter.utils.js';
 
 /**
  * Paid ads (Phase 4 #27). ₹100/day by default (AD_DAILY_FEE), plus GST,
@@ -76,6 +77,7 @@ export const createAd = asyncHandler(async (req, res) => {
     } else if (!creative.mediaUrl || !creative.headline) {
         throw new ApiError(400, 'Add a picture or video and a headline, or choose one of your posts');
     }
+    await assertTextAllowed('ad', { headline: creative.headline, body: creative.body, label: cta.label, url: cta.url });
 
     const gstP = await gstPercent();
     const price = adPrice(days, s.dailyFee, gstP);

@@ -18,6 +18,9 @@ const UserSchema = new mongoose.Schema({
     location: String,
     address: String,
     // Privacy settings
+    // Sign-up stores true: a new account's number is hidden until its owner shows
+    // it. The default stays false for older accounts, which never had a choice
+    // stored and show theirs today.
     isPhoneNumberHidden: { type: Boolean, default: false },
     isAddressHidden: { type: Boolean, default: false },
     privacy: { type: String, enum: ['private', 'public'], default: 'public' },

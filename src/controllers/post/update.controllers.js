@@ -9,6 +9,8 @@ import mongoose from "mongoose";
 import { interactionSettingsOf } from "./visibility.js";
 import { resolveMentions, notifyMentions } from "../../utils/mentions.utils.js";
 import { normalizeSubcategories } from "../../utils/postExtras.utils.js";
+import { assertTextAllowed } from "../../utils/contentFilter.utils.js";
+import { postTextsOf } from "./postText.js";
 import {
     readHideAddress,
     splitServiceAddress,
@@ -42,6 +44,8 @@ export const editPost = asyncHandler(async (req, res) => {
     if (post.userId.toString() !== userId.toString()) {
         throw new ApiError(403, "You can only edit your own posts");
     }
+
+    await assertTextAllowed("post", postTextsOf(req.body), post.toObject());
 
     const parsedMentions = typeof mentions === "string" ? JSON.parse(mentions) : mentions;
     const parsedTags = typeof tags === "string" ? JSON.parse(tags) : tags;

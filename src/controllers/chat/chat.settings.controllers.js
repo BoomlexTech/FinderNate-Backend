@@ -10,6 +10,7 @@ import { redisClient } from '../../config/redis.config.js';
 import { uploadBufferToBunny } from '../../utils/bunny.js';
 import { checkGroupPermission } from '../../utils/chatRoles.rules.js';
 import { MAX_PINNED_CHATS, pinFieldsFor } from '../../utils/chatPin.utils.js';
+import { assertTextAllowed } from '../../utils/contentFilter.utils.js';
 
 export const updateChatTheme = asyncHandler(async (req, res) => {
     const currentUserId = req.user._id;
@@ -152,6 +153,7 @@ export const updateGroupName = asyncHandler(async (req, res) => {
     if (!groupName || !groupName.trim()) {
         throw new ApiError(400, 'Group name is required');
     }
+    await assertTextAllowed('group', { groupName }, { groupName: chat.groupName });
 
     chat.groupName = groupName.trim();
     await chat.save();

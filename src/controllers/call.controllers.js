@@ -1,5 +1,6 @@
 import Call from '../models/call.models.js';
 import { getPushTargets, sendFcmToTargets } from '../services/pushTargets.service.js';
+import { ringOnIphone, replaceRingOnIphones } from '../services/callPush.service.js';
 import Chat from '../models/chat.models.js';
 import Message from '../models/message.models.js';
 import { User } from '../models/user.models.js';
@@ -25,6 +26,12 @@ const safeEmitToUser = (userId, event, data) => {
     } else {
         console.warn(`Socket not ready, skipping ${event} for user ${userId}`);
     }
+};
+
+// The banner an iPhone rings with stays until another push takes its place.
+// Fire and forget, like the pushes that ring.
+const quietIphones = (call, outcome) => {
+    replaceRingOnIphones(call, outcome).catch((err) => console.error('Call over push failed:', err?.message || err));
 };
 
 // Helper function to validate ObjectId
@@ -91,6 +98,7 @@ const closeStaleCall = async (call, verdict, room) => {
 
     // Close the Stream.io room too - the DB status alone leaves it live
     endStreamRoom(call._id);
+    if (closure.status === 'missed') quietIphones(updated, 'missed');
 
     call.participants.map(p => p.toString()).forEach(participantId => {
         safeEmitToUser(participantId, closure.status === 'missed' ? 'call_timeout' : 'call_ended', {
@@ -369,6 +377,7 @@ export const initiateCall = asyncHandler(async (req, res) => {
                 type: 'incoming_call',
                 androidDataOnly: true,
                 ttlMs: 30 * 1000,
+                iphone: ringOnIphone({ callId: newCall._id, callerName: req.user.fullName || req.user.username, callType }),
                 data: {
                     callId: newCall._id.toString(),
                     callerId: currentUserId.toString(),
@@ -379,6 +388,11 @@ export const initiateCall = asyncHandler(async (req, res) => {
                     status: 'ringing' // Include status so receiver knows call is ringing
                 }
             });
+            // Hung up while the push was on its way: the quiet one must be the
+            // last to arrive, or an iPhone goes on saying "Incoming call".
+            if (targets.some((t) => t.isIphone) && await Call.exists({ _id: newCall._id, status: 'missed' })) {
+                quietIphones(newCall, 'missed');
+            }
         })().catch(err => console.error('Incoming call push failed:', err?.message || err));
 
         // Emit call initiation via socket (as backup or if FCM failed)
@@ -460,6 +474,7 @@ export const acceptCall = asyncHandler(async (req, res) => {
     // Update call status with transaction - fetch and update in same transaction
     const session = await mongoose.startSession();
     let updatedCall;
+    let answeredNow = false;
 
     try {
         await session.withTransaction(async () => {
@@ -509,6 +524,7 @@ export const acceptCall = asyncHandler(async (req, res) => {
             await call.save({ session });
 
             updatedCall = call;
+            answeredNow = true;
         });
     } catch (error) {
         console.error('❌ Transaction failed:', error);
@@ -516,6 +532,7 @@ export const acceptCall = asyncHandler(async (req, res) => {
     } finally {
         await session.endSession();
     }
+    if (answeredNow) quietIphones(updatedCall, 'answered');
 
     // Fetch populated call data after transaction
     const populatedCall = await Call.findById(callId)
@@ -652,6 +669,7 @@ export const declineCall = asyncHandler(async (req, res) => {
     // The room was created on initiate - close it, or the caller's token keeps
     // working against a live Stream room after the call was refused.
     endStreamRoom(callId);
+    quietIphones(updatedCall, 'declined');
 
     // Fetch populated call data after transaction
     const populatedCall = await Call.findById(callId)
@@ -703,6 +721,7 @@ export const endCall = asyncHandler(async (req, res) => {
     // Update call status with transaction - fetch and update in same transaction
     const session = await mongoose.startSession();
     let updatedCall;
+    let endedNow = false;
 
     try {
         await session.withTransaction(async () => {
@@ -751,6 +770,7 @@ export const endCall = asyncHandler(async (req, res) => {
 
             await call.save({ session });
             updatedCall = call;
+            endedNow = true;
         });
     } catch (error) {
         console.error('❌ Transaction failed:', error);
@@ -762,6 +782,7 @@ export const endCall = asyncHandler(async (req, res) => {
     // End the media room as well - without this the DB says the call is over
     // while the Stream room stays live and both parties' tokens still join it.
     endStreamRoom(callId);
+    if (endedNow && updatedCall.status === 'missed') quietIphones(updatedCall, 'missed');
 
     // Fetch populated call data after transaction
     const populatedCall = await Call.findById(callId)
@@ -845,7 +866,8 @@ export const endCall = asyncHandler(async (req, res) => {
     if (populatedCall.status === 'missed' && otherParticipants.length > 0) {
         const callerName = req.user.fullName || req.user.username;
         (async () => {
-            const targets = await getPushTargets(otherParticipants);
+            // iPhones have their own (quietIphones, above).
+            const targets = (await getPushTargets(otherParticipants)).filter((t) => !t.isIphone);
             if (!targets.length) return;
             await sendFcmToTargets(targets, {
                 title: 'Missed call',
@@ -1053,6 +1075,7 @@ export const forceEndActiveCalls = asyncHandler(async (req, res) => {
 
             // Close the media room as well, not just our record of it
             endStreamRoom(call._id);
+            if (call.status === 'missed') quietIphones(call, 'missed');
 
             // Notify other participants
             const otherParticipants = call.participants

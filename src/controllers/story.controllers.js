@@ -17,6 +17,7 @@ import Business from "../models/business.models.js";
 import Follower from "../models/follower.models.js";
 import { checkContentVisibility } from "../middlewares/privacy.middleware.js";
 import { POST_MEDIA_LIMITS_MB, tooLargeMessage } from "../constants/uploadLimits.js";
+import { assertTextAllowed } from "../utils/contentFilter.utils.js";
 
 // 1. Upload Story
 export const uploadStory = asyncHandler(async (req, res) => {
@@ -34,6 +35,9 @@ export const uploadStory = asyncHandler(async (req, res) => {
     } catch (e) {
         throw e instanceof EditValidationError ? new ApiError(400, e.message) : e;
     }
+
+    // Before the upload, so a refused story leaves no file behind.
+    await assertTextAllowed('story', { caption: req.body.caption, stickers: stickers.map((sticker) => sticker.data) });
 
     let mediaUrl;
     let mediaType;

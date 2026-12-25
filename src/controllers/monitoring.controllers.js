@@ -6,6 +6,7 @@ import {
     MetricsCollector
 } from '../utils/monitoring.utils.js';
 import { runExpiryCheckNow } from '../jobs/subscriptionExpiry.job.js';
+import { contentFilterCounts } from '../utils/contentFilter.utils.js';
 
 /**
  * Monitoring and Admin Controllers
@@ -71,7 +72,7 @@ export const getErrorLogs = asyncHandler(async (req, res) => {
  * GET /api/v1/admin/monitoring/metrics
  */
 export const getMetrics = asyncHandler(async (req, res) => {
-    const metrics = MetricsCollector.getMetrics();
+    const metrics = { ...MetricsCollector.getMetrics(), contentFilter: contentFilterCounts() };
 
     res.status(200).json(
         new ApiResponse(200, metrics, 'Metrics fetched successfully')

@@ -8,6 +8,7 @@ import { sendSms, assertSmsDeliverable } from "../../utils/sendSms.js";
 import { sendEmail } from "../../utils/sendEmail.js";
 import { renderOtpEmail } from "../../utils/emailTemplate.js";
 import { readSignupOtpMethod, resendSignupOtpMethod, verifiedFlagsFor } from "../../utils/signupOtp.rules.js";
+import { assertTextAllowed } from "../../utils/contentFilter.utils.js";
 import { TempUser } from "../../models/tempUser.models.js";
 import { AuthOtp } from "../../models/authOtp.models.js";
 import { AcceptanceLog } from "../../models/acceptanceLog.models.js";
@@ -28,6 +29,7 @@ import {
     assertValidPassword,
     assertMinimumAge,
     normalizePhone,
+    signupPhoneOf,
     rateCheckAndUpsertOtp,
     clientIp,
     assertOtpNotLocked,
@@ -41,15 +43,21 @@ const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const normalizeEmail = (email) => String(email ?? '').trim().toLowerCase();
 
-//* The pending signup a verify / resend call is about.
+//* The pending signup a verify / resend call is about, as a plain object (see
+//* the note on .lean() in verifyRegistrationOTP).
 //*
 //* TempUser rows are keyed by phone number, so the phone is the exact key when
-//* the client sends it (both clients do). An email-only call falls back to the
-//* newest pending signup for that address.
-const findPendingSignup = ({ phone, email }) => {
-    if (phone) return TempUser.findOne({ phoneNumber: normalizePhone(phone) });
-    if (email) return TempUser.findOne({ email: normalizeEmail(email) }).sort({ updatedAt: -1 });
-    return null;
+//* the client sends it. A signup without a number is keyed by its email address.
+//* It comes before any other signup for that address: somebody else could start
+//* one with their own number and password, and that one must not be finished by
+//* the code this person received.
+const findPendingSignup = async ({ phone, email }) => {
+    if (signupPhoneOf(phone) || !email) {
+        return TempUser.findOne({ phoneNumber: normalizePhone(phone) }).lean();
+    }
+    const address = normalizeEmail(email);
+    return await TempUser.findOne({ email: address, phoneNumber: null }).sort({ updatedAt: -1 }).lean()
+        || await TempUser.findOne({ email: address }).sort({ updatedAt: -1 }).lean();
 };
 
 //* Sends the signup code by SMS or by email, with the same failure handling
@@ -97,7 +105,9 @@ const registerUser = asyncHandler(async (req, res) => {
     //* Signup code by SMS or by email — the person's choice on the form.
     const otpMethod = readSignupOtpMethod(req.body);
 
-    if (!fullName || !username || !email || !password || !confirmPassword || !phoneNumber) {
+    //* The phone number is only needed when the code goes to it. Without one the
+    //* account has no number until its owner adds one in Settings.
+    if (!fullName || !username || !email || !password || !confirmPassword || (!phoneNumber && otpMethod !== 'email')) {
         throw new ApiError(400, "All fields are required");
     }
 
@@ -151,11 +161,13 @@ const registerUser = asyncHandler(async (req, res) => {
     //* no schema validators, so nothing downstream would catch it.
     assertMinimumAge(dateOfBirth);
 
+    await assertTextAllowed('sign-up', { username: normalizedUsername, fullName });
+
     const normalizedEmail = String(email).trim().toLowerCase();
     //* One canonical shape for phone numbers. The web sent countryCode+number
     //* and the app sent the bare national number, so the same person signing
     //* up on both created two records.
-    const normalizedPhone = normalizePhone(phoneNumber);
+    const normalizedPhone = otpMethod === 'email' ? signupPhoneOf(phoneNumber) : normalizePhone(phoneNumber);
 
     //* Can this number receive the SMS AT ALL — asked here, with the other input
     //* checks, and NOT left to sendSms below.
@@ -211,15 +223,17 @@ const registerUser = asyncHandler(async (req, res) => {
     //* legal.controllers.js state the same rule.
     const { ip: consentIp, userAgent: consentUserAgent } = extractClientMeta(req);
 
-    await TempUser.findOneAndUpdate(
-        { phoneNumber: normalizedPhone },
+    const savePendingSignup = () => TempUser.findOneAndUpdate(
+        //* Never keyed on an empty number: everybody who signs up without one
+        //* would share a single row and overwrite each other.
+        normalizedPhone ? { phoneNumber: normalizedPhone } : { email: normalizedEmail, phoneNumber: null },
         {
             fullName,
             fullNameLower: fullName.toLowerCase(),
             username: normalizedUsername,
             email: normalizedEmail,
             password: hashedPassword,
-            phoneNumber: normalizedPhone,
+            ...(normalizedPhone ? { phoneNumber: normalizedPhone } : {}),
             dateOfBirth,
             gender: gender || 'prefer-not-to-say',
             //* Where the code went, so a resend that does not say repeats it.
@@ -234,6 +248,7 @@ const registerUser = asyncHandler(async (req, res) => {
         },
         { upsert: true, new: true, strict: false }
     );
+    if (normalizedPhone) await savePendingSignup();
 
     const plainOtp = Math.floor(100000 + Math.random() * 900000).toString();
     const hashedOtp = await AuthOtp.hashOtp(plainOtp);
@@ -251,6 +266,11 @@ const registerUser = asyncHandler(async (req, res) => {
         expiry,
         ip: clientIp(req),
     });
+
+    //* A signup without a number is saved only now, once a new code may be sent.
+    //* An email address is easy to know: a second attempt within the minute, by
+    //* anybody, must not put its own password behind the code already on its way.
+    if (!normalizedPhone) await savePendingSignup();
 
     await deliverSignupOtp({ otpMethod, phone: normalizedPhone, email: normalizedEmail, otp: plainOtp });
 
@@ -270,7 +290,7 @@ const verifyRegistrationOTP = asyncHandler(async (req, res) => {
     const otpMethod = readSignupOtpMethod(req.body);
 
     if (otpMethod === 'email') {
-        if ((!phone && !email) || !otp) {
+        if ((!signupPhoneOf(phone) && !email) || !otp) {
             throw new ApiError(400, "Email address and OTP are required");
         }
     } else if (!phone || !otp) {
@@ -286,7 +306,7 @@ const verifyRegistrationOTP = asyncHandler(async (req, res) => {
     //* signup is read first; a client that also sent an `email` of its own has
     //* to be talking about that same address.
     if (otpMethod === 'email') {
-        const pending = await findPendingSignup({ phone, email }).lean();
+        const pending = await findPendingSignup({ phone, email });
         if (!pending) {
             throw new ApiError(404, "Registration session not found. Please register again.");
         }
@@ -321,14 +341,15 @@ const verifyRegistrationOTP = asyncHandler(async (req, res) => {
         await registerFailedOtpAttempt(otpRecord);
     }
 
-    //* .lean() — the raw driver document, not a hydrated model.
+    //* findPendingSignup reads with .lean() — the raw driver document, not a
+    //* hydrated model.
     //*
     //* registerUser parks the signup consent on this row (legalConsentGiven and
     //* friends) and those keys are NOT declared on TempUserSchema, so a
     //* hydrated document would drop them on read and the consent would be lost
     //* between the two halves of registration. Everything below reads plain
     //* fields off this object, so lean costs nothing.
-    const tempUser = await findPendingSignup({ phone, email }).lean();
+    const tempUser = await findPendingSignup({ phone, email });
     if (!tempUser) {
         throw new ApiError(404, "Registration session not found. Please register again.");
     }
@@ -402,7 +423,9 @@ const verifyRegistrationOTP = asyncHandler(async (req, res) => {
         username: String(tempUser.username).trim().toLowerCase(),
         email: String(tempUser.email).trim().toLowerCase(),
         password: tempUser.password,
-        phoneNumber: normalizePhone(tempUser.phoneNumber),
+        //* Left out when there is none, never stored empty: an empty text is a
+        //* value, and two accounts would then seem to share a number.
+        ...(tempUser.phoneNumber ? { phoneNumber: normalizePhone(tempUser.phoneNumber) } : {}),
         dateOfBirth: tempUser.dateOfBirth,
         gender: tempUser.gender || 'prefer-not-to-say',
         //* Only the channel the code actually arrived on is proven. The other
@@ -415,7 +438,9 @@ const verifyRegistrationOTP = asyncHandler(async (req, res) => {
         adminActionReason: null,
         privacy: "public",
         isFullPrivate: false,
-        isPhoneNumberHidden: false,
+        //* Hidden from other people until its owner shows it (Settings > Privacy
+        //* & safety). Accounts from before this keep what they have.
+        isPhoneNumberHidden: true,
         isAddressHidden: false,
         isBusinessProfile: false,
         isBlueTickVerified: false,
@@ -503,17 +528,17 @@ const resendRegistrationOTP = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Phone number is required");
     }
 
-    //* .lean(): `otpMethod` is parked on the row without being declared on
-    //* TempUserSchema (like the consent fields), so a hydrated document would
-    //* not show it.
-    const tempUser = await findPendingSignup({ phone, email }).lean();
+    //* Read with .lean(): `otpMethod` is parked on the row without being
+    //* declared on TempUserSchema (like the consent fields), so a hydrated
+    //* document would not show it.
+    const tempUser = await findPendingSignup({ phone, email });
 
     //* The channel asked for now; else the one the signup started with; else
     //* SMS, which is what a client that predates the choice expects. Asking
     //* for the other channel here is how "send it to my email instead" works.
     const otpMethod = resendSignupOtpMethod(req.body, tempUser?.otpMethod);
 
-    const normalizedPhone = normalizePhone(tempUser?.phoneNumber || phone);
+    const normalizedPhone = normalizePhone(tempUser ? tempUser.phoneNumber : phone);
 
     //* Before anything is charged for it — see registerUser above. A resend is
     //* where the old ordering hurt most: the cooldown armed by the previous
@@ -523,6 +548,11 @@ const resendRegistrationOTP = asyncHandler(async (req, res) => {
 
     if (!tempUser) {
         throw new ApiError(404, "Registration session not found. Please register again.");
+    }
+
+    //* "Send it by SMS instead" on a signup without a number.
+    if (otpMethod === 'phone' && !normalizedPhone) {
+        throw new ApiError(400, "There is no phone number on this sign-up, so the code can only go to your email address.");
     }
 
     const normalizedEmail = normalizeEmail(tempUser.email);

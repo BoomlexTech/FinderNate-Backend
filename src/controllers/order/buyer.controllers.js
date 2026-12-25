@@ -3,6 +3,7 @@ import { ApiError } from "../../utils/ApiError.js";
 import { ApiResponse } from "../../utils/ApiResponse.js";
 import Order from "../../models/order.models.js";
 import { sendOrderNotification, populateOrder } from "./helpers.js";
+import { assertTextAllowed } from "../../utils/contentFilter.utils.js";
 
 const VALID_DISPUTE_REASONS = ['damaged_product', 'wrong_item', 'missing_item', 'not_as_described', 'defective', 'counterfeit', 'other'];
 
@@ -37,6 +38,8 @@ export const confirmDelivery = asyncHandler(async (req, res) => {
     if (order.orderStatus !== 'delivered' && order.orderStatus !== 'shipped') {
         throw new ApiError(400, "Order must be shipped or delivered first");
     }
+    // Reviews are shown to everybody on the seller's profile.
+    await assertTextAllowed("review", { review });
 
     order.orderStatus = 'confirmed';
     // Payment stays held — admin will manually release
@@ -236,6 +239,7 @@ export const rateSeller = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Order must be delivered or confirmed to rate the seller");
     }
     if (order.buyerRating) throw new ApiError(400, "You have already rated this seller");
+    await assertTextAllowed("review", { review });
 
     order.buyerRating = rating;
     order.buyerReview = review;

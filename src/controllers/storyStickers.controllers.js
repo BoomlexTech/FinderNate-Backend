@@ -7,6 +7,7 @@ import StickerResponse from '../models/stickerResponse.models.js';
 import { User } from '../models/user.models.js';
 import { notifyActivity } from '../utils/activityNotify.utils.js';
 import { assertCanEngage } from './storyEngagement.controllers.js';
+import { assertTextAllowed } from '../utils/contentFilter.utils.js';
 import {
     EditValidationError, readStickerAnswer, summarizeSticker, statsFromGroups, stickersForViewer, MAX_QUESTION_ANSWER_LENGTH,
 } from '../utils/phase5.rules.js';
@@ -94,6 +95,7 @@ export const respondToSticker = asyncHandler(async (req, res) => {
     try { answer = readStickerAnswer(sticker, req.body); } catch (e) {
         throw e instanceof EditValidationError ? new ApiError(400, e.message) : e;
     }
+    if (sticker.type === 'question') await assertTextAllowed('story question', { text: answer.text });
 
     const filter = { storyId: story._id, stickerId: sticker.id, userId };
     const base = { storyOwnerId: story.userId, stickerType: sticker.type };
@@ -171,6 +173,7 @@ export const replyToQuestion = asyncHandler(async (req, res) => {
     if (!isValidId(req.params.responseId)) throw new ApiError(404, 'That question is not here.');
     const text = typeof req.body?.text === 'string' ? req.body.text.replace(/\s+/g, ' ').trim().slice(0, MAX_QUESTION_ANSWER_LENGTH) : '';
     if (!text) throw new ApiError(400, 'Write your answer first.');
+    await assertTextAllowed('story question', { text });
     const row = await StickerResponse.findOneAndUpdate(
         { _id: req.params.responseId, storyId: story._id, stickerId: req.params.stickerId, stickerType: 'question' },
         { $set: { reply: { text, at: new Date() } } },

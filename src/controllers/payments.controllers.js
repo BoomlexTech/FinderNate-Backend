@@ -38,6 +38,7 @@ import Message from "../models/message.models.js";
 import socketManager from "../config/socket.js";
 import { publicApiUrl } from "../utils/publicUrls.js";
 import { publicServicePlace } from "../utils/serviceAddress.utils.js";
+import { assertTextAllowed } from "../utils/contentFilter.utils.js";
 
 // Always use configured FRONTEND_URL for payment links (never use request origin)
 const getFrontendUrl = () => {
@@ -344,6 +345,8 @@ export const createPaymentLink = asyncHandler(async (req, res) => {
     if (!productName || !price) {
         throw new ApiError(400, "Product name and price are required");
     }
+    // Anybody with the link can read these.
+    await assertTextAllowed("payment link", { productName, productDescription });
 
     let productDetails = { name: productName, description: productDescription, price, images: images || [] };
     let linkContentType = null;

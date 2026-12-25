@@ -26,6 +26,14 @@ const ReportSchema = new mongoose.Schema({
         ref: 'Story',
         default: null
     },
+    // A chat message, a review, a group and so on are reported as the account
+    // behind them. This is the id of the thing itself, so that one person can
+    // report two different messages of the same account (see aboutIdOf in
+    // report.controllers.js). Null for a report about the account as such.
+    aboutId: {
+        type: mongoose.Schema.Types.ObjectId,
+        default: null
+    },
     reason: {
         type: String,
         required: true,
@@ -63,7 +71,9 @@ const ReportSchema = new mongoose.Schema({
         type: String,
         enum: ['none', 'warning', 'content_deleted', 'user_suspended', 'user_banned'],
         default: 'none'
-    }
+    },
+    // When the e-mail about new reports went out (jobs/reportMail.job.js).
+    mailedAt: { type: Date, default: null }
 }, { timestamps: true });
 
 // Prevent duplicate reports from same user for the same specific target.
@@ -91,7 +101,7 @@ ReportSchema.index(
     }
 );
 ReportSchema.index(
-    { reporterId: 1, reportedUserId: 1 },
+    { reporterId: 1, reportedUserId: 1, aboutId: 1 },
     {
         unique: true,
         partialFilterExpression: {

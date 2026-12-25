@@ -33,7 +33,7 @@ export const getAllReports = asyncHandler(async (req, res) => {
         filter.status = status;
     }
 
-    if (reason && ['spam', 'harassment', 'nudity', 'violence', 'hateSpeech', 'scam', 'other'].includes(reason)) {
+    if (Report.schema.path('reason').enumValues.includes(reason)) {
         filter.reason = reason;
     }
 

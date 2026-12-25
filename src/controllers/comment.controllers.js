@@ -12,6 +12,7 @@ import socketManager from "../config/socket.js";
 import { assertCanViewPostById, assertPostInteractionAllowed } from "./post/visibility.js";
 import { resolveMentions, notifyMentions } from "../utils/mentions.utils.js";
 import { invalidatePostCaches } from "./post/helpers.js";
+import { assertTextAllowed } from "../utils/contentFilter.utils.js";
 
 const ENGAGEMENT_TTL = RedisTTL.POST_ENGAGEMENT;
 
@@ -98,6 +99,7 @@ export const createComment = asyncHandler(async (req, res) => {
     const targetPost = await assertCanViewPostById(postId, userId);
     // The author can switch comments off per post (#18); replies count too.
     assertPostInteractionAllowed(targetPost, userId, 'comment');
+    await assertTextAllowed('comment', { content });
 
     // If replying to a comment, fetch parent info and set up thread structure
     let finalReplyToUserId = replyToUserId || null;
@@ -558,7 +560,8 @@ export const updateComment = asyncHandler(async (req, res) => {
     if (!content) throw new ApiError(400, "content is required");
 
     const existingComment = await assertCommentAuthor(commentId, userId);
-    const previous = await Comment.findById(commentId).select('mentions').lean();
+    const previous = await Comment.findById(commentId).select('mentions content').lean();
+    await assertTextAllowed('comment', { content }, { content: previous?.content });
     const mentionIds = await resolveMentions({ texts: [content], authorId: userId });
 
     const comment = await Comment.findByIdAndUpdate(

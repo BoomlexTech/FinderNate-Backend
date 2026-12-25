@@ -402,6 +402,10 @@ export const uploadBufferToBunny = async (fileBuffer, folder = "posts", original
     }
 };
 
+// Without one, a storage that takes the request and never answers would hold up
+// whoever waits for it, for good.
+const DELETE_TIMEOUT_MS = 30 * 1000;
+
 export const deleteFromBunny = async (url) => {
     try {
         // Stream videos do not live in the storage zone, so the storage DELETE
@@ -413,7 +417,7 @@ export const deleteFromBunny = async (url) => {
             try {
                 await axios.delete(
                     `${STREAM_API}/${STREAM_CONFIG.libraryId}/videos/${guid}`,
-                    { headers: { AccessKey: STREAM_CONFIG.apiKey } }
+                    { headers: { AccessKey: STREAM_CONFIG.apiKey }, timeout: DELETE_TIMEOUT_MS }
                 );
                 return { success: true, result: 'ok', url };
             } catch (error) {
@@ -428,6 +432,7 @@ export const deleteFromBunny = async (url) => {
         const filePath = url.replace(`${BUNNY_CONFIG.cdnUrl}/`, '').split('?')[0];
         const response = await axios.delete(`${BUNNY_CONFIG.storageApiUrl}/${filePath}`, {
             headers: { 'AccessKey': BUNNY_CONFIG.accessKey },
+            timeout: DELETE_TIMEOUT_MS,
         });
         return { success: true, result: response.status === 200 ? 'ok' : 'not_found', url };
     } catch (error) {
@@ -457,6 +462,33 @@ export const deleteMultipleFromBunny = async (urls) => {
 };
 
 export const isBunnyUrl = (url) => url && url.includes(BUNNY_CONFIG.cdnUrl);
+
+const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const literally = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const storedFile = (ending) => new RegExp([
+    BUNNY_CONFIG.cdnUrl && `${literally(BUNNY_CONFIG.cdnUrl)}/(?:[\\w-]+/)+(?<name>\\d{13}-${UUID})\\.${ending}`,
+    STREAM_CONFIG.cdnHost && `https://${literally(STREAM_CONFIG.cdnHost)}/(?<guid>${UUID})`,
+].filter(Boolean).join('|') || '(?!)', 'g');
+const FILE_IN_TEXT = storedFile('[\\w-]*');
+// generateFilePath takes over whatever follows the last dot of a file's name, and
+// that can be all of it: "….Aadhaar card", "….pdf (1)". Without %, which a storage
+// could read as another path.
+const FILE_ALONE = storedFile('[^"?#%\\\\/]+');
+
+/**
+ * The files of ours that a value (a document, a list, a text) links to: a Map
+ * from the part of the name that is unique to the bare link, without "?width=300".
+ *
+ * Only names this module gives out count, those of generateFilePath and of
+ * Stream. People can type any link into some fields, and with one that ends in
+ * "/" deleteFromBunny would delete a whole folder.
+ *
+ * [alone]: the texts in [value] are nothing but links, so everything up to the end
+ * belongs to the name.
+ */
+export const storedFilesIn = (value, { alone = false } = {}) => new Map(
+    [...JSON.stringify(value ?? null).matchAll(alone ? FILE_ALONE : FILE_IN_TEXT)].map(({ 0: link, groups }) => [groups.name || groups.guid, link])
+);
 
 export const generateOptimizedImageUrl = (url, options = {}) => {
     const { width = null, height = null, quality = 85, format = null, crop = null } = options;

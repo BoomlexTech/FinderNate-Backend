@@ -8,7 +8,8 @@ import UserDevice from '../models/userDevice.models.js';
  * Reads the new device register and the old single `User.fcmToken` (still
  * written by older app versions), and returns one entry per (account, token).
  * `sharedDevice` is true when the same phone holds more than one signed-in
- * account, so the notification can say which account it's for.
+ * account, so the notification can say which account it's for. `isIphone` is
+ * true when the token was registered by the iPhone app.
  */
 export const getPushTargets = async (userIds) => {
     const ids = [...new Set((Array.isArray(userIds) ? userIds : [userIds]).filter(Boolean).map(String))];
@@ -38,10 +39,14 @@ export const getPushTargets = async (userIds) => {
     const tokens = [...new Set(targets.map((t) => t.token))];
     const counts = await UserDevice.aggregate([
         { $match: { token: { $in: tokens } } },
-        { $group: { _id: '$token', n: { $sum: 1 } } },
+        { $group: { _id: '$token', n: { $sum: 1 }, platforms: { $addToSet: '$platform' } } },
     ]);
-    const perToken = new Map(counts.map((c) => [c._id, c.n]));
-    return targets.map((t) => ({ ...t, sharedDevice: (perToken.get(t.token) || 0) > 1 }));
+    const perToken = new Map(counts.map((c) => [c._id, c]));
+    return targets.map((t) => ({
+        ...t,
+        sharedDevice: (perToken.get(t.token)?.n || 0) > 1,
+        isIphone: perToken.get(t.token)?.platforms?.includes('ios') === true,
+    }));
 };
 
 export const isDeadTokenError = (error) =>
@@ -84,49 +89,72 @@ export const titleFor = (title, target) =>
     target?.sharedDevice && target.username ? `${title} · @${target.username}` : title;
 
 /**
- * One FCM message per target. `accountId` and `accountUsername` are always in
- * the data, so the app can open the right account when the push is tapped.
+ * The FCM message for one target. `accountId` and `accountUsername` are always
+ * in the data, so the app can open the right account when the push is tapped.
  * `dataOnly` sends without a tray notification (calls use their own UI).
- */
-/**
+ *
  * `androidDataOnly`: Android gets the data alone and the app draws the
  * notification itself — used for incoming calls, so the phone shows ONE
  * ringing banner with Accept / Decline instead of the system's plain copy
  * next to it (client feedback: "the Accept and Decline buttons are not
  * working"). iPhones still get the alert. `ttlMs` drops a push that could not
  * be delivered in time (a call should never ring minutes later).
+ *
+ * `iphone`: { title, body, headers, aps }, what an iPhone is told instead where
+ * it needs something else (services/callPush.service.js).
  */
-export const sendFcmToTargets = async (targets, { title, body, type, data = {}, dataOnly = false, androidDataOnly = false, ttlMs } = {}) => {
+export const messageForTarget = (t, { title, body, type, data = {}, dataOnly = false, androidDataOnly = false, ttlMs, iphone } = {}) => {
+    const fullData = stringifyData({ ...data, type, accountId: t.userId, accountUsername: t.username });
+    if (t.isIphone && iphone) {
+        const alert = { title: titleFor(iphone.title, t), body: iphone.body };
+        return {
+            token: t.token,
+            data: { ...fullData, ...alert },
+            apns: { headers: iphone.headers, payload: { aps: { alert, contentAvailable: true, ...iphone.aps } } },
+        };
+    }
+
+    const shownTitle = titleFor(title, t);
+    const message = {
+        token: t.token,
+        data: dataOnly ? { ...fullData, title: shownTitle, body: body || '' } : fullData,
+        android: { priority: 'high', ...(ttlMs ? { ttl: ttlMs } : {}) },
+        apns: { payload: { aps: { contentAvailable: true, sound: 'default', ...(HIGH_PRIORITY.has(type) ? { badge: 1 } : {}) } } },
+    };
+    if (androidDataOnly && !dataOnly) {
+        message.data = { ...fullData, title: shownTitle, body: body || '' };
+        message.apns.payload.aps.alert = { title: shownTitle, body };
+    } else if (!dataOnly) {
+        message.notification = { title: shownTitle, body };
+        message.android.notification = {
+            channelId: CHANNEL_BY_TYPE[type] || 'follows',
+            priority: HIGH_PRIORITY.has(type) ? 'high' : 'default',
+            defaultVibrateTimings: true,
+            sound: 'default',
+        };
+        message.apns.payload.aps.alert = { title: shownTitle, body };
+    }
+    // A number on the app's icon means "this many unread". A 1 that is the same
+    // for one message and for twenty says nothing, so an iPhone gets none.
+    if (t.isIphone) delete message.apns.payload.aps.badge;
+    return message;
+};
+
+/** Sends one push to every target. A token Firebase says is dead is removed. */
+export const sendFcmToTargets = async (targets, payload = {}) => {
     if (!targets?.length || !admin.apps.length) return { sent: 0 };
     const messaging = getMessaging();
     let sent = 0;
     await Promise.allSettled(targets.map(async (t) => {
-        const fullData = stringifyData({ ...data, type, accountId: t.userId, accountUsername: t.username });
-        const shownTitle = titleFor(title, t);
-        const message = {
-            token: t.token,
-            data: dataOnly ? { ...fullData, title: shownTitle, body: body || '' } : fullData,
-            android: { priority: 'high', ...(ttlMs ? { ttl: ttlMs } : {}) },
-            apns: { payload: { aps: { contentAvailable: true, sound: 'default', ...(HIGH_PRIORITY.has(type) ? { badge: 1 } : {}) } } },
-        };
-        if (androidDataOnly && !dataOnly) {
-            message.data = { ...fullData, title: shownTitle, body: body || '' };
-            message.apns.payload.aps.alert = { title: shownTitle, body };
-        } else if (!dataOnly) {
-            message.notification = { title: shownTitle, body };
-            message.android.notification = {
-                channelId: CHANNEL_BY_TYPE[type] || 'follows',
-                priority: HIGH_PRIORITY.has(type) ? 'high' : 'default',
-                defaultVibrateTimings: true,
-                sound: 'default',
-            };
-            message.apns.payload.aps.alert = { title: shownTitle, body };
-        }
         try {
-            await messaging.send(message);
+            await messaging.send(messageForTarget(t, payload));
             sent += 1;
         } catch (error) {
-            if (isDeadTokenError(error)) await dropDeadToken(t.userId, t.token);
+            // "Invalid argument" can also mean that something is wrong with the
+            // message. An iPhone must not lose its token over its own version of
+            // one; the next ordinary push tells whether the token is dead.
+            const unsure = payload.iphone && t.isIphone && error?.code === 'messaging/invalid-argument';
+            if (!unsure && isDeadTokenError(error)) await dropDeadToken(t.userId, t.token);
             else console.warn(`[push] FCM send failed for ${t.userId}: ${error?.message}`);
         }
     }));

@@ -14,7 +14,13 @@ export const SETTING_KEYS = {
     AD_DAILY_FEE: 'AD_DAILY_FEE',       // ₹ per day before GST (#29)
     ADS_ENABLED: 'ADS_ENABLED',         // true / false
     // Lock "End-to-end encrypted" shown in one-to-one chats (client item #14).
-    E2EE_INDICATOR: 'E2EE_INDICATOR',   // true / false
+    E2EE_INDICATOR: 'E2EE_INDICATOR',   // false hides it; it only ever shows in a chat that really is encrypted
+    // The check on text other people can read (utils/contentFilter.utils.js).
+    CONTENT_FILTER_ENABLED: 'CONTENT_FILTER_ENABLED',             // true / false
+    CONTENT_FILTER_EXTRA_WORDS: 'CONTENT_FILTER_EXTRA_WORDS',     // ["word", "two words"], refused as well
+    CONTENT_FILTER_ALLOWED_WORDS: 'CONTENT_FILTER_ALLOWED_WORDS', // ["word", "two words"], never a reason to refuse
+    // Removing the files of deleted accounts (services/accountDeletion.service.js).
+    ACCOUNT_FILE_REMOVAL_ENABLED: 'ACCOUNT_FILE_REMOVAL_ENABLED', // false: they wait until it is true again
 };
 
 export const ALLOWED_SETTING_KEYS = Object.values(SETTING_KEYS);
@@ -32,7 +38,14 @@ export const SETTING_KEY_TYPES = {
     AD_DAILY_FEE: 'number',
     ADS_ENABLED: 'boolean',
     E2EE_INDICATOR: 'boolean',
+    CONTENT_FILTER_ENABLED: 'boolean',
+    CONTENT_FILTER_EXTRA_WORDS: 'string[]',
+    CONTENT_FILTER_ALLOWED_WORDS: 'string[]',
+    ACCOUNT_FILE_REMOVAL_ENABLED: 'boolean',
 };
+
+/** Lists that may be saved empty, so that the last word can be taken off again. */
+export const LISTS_THAT_MAY_BE_EMPTY = Object.freeze(['CONTENT_FILTER_EXTRA_WORDS', 'CONTENT_FILTER_ALLOWED_WORDS']);
 
 /**
  * Used when a setting has never been saved. Listings were switched off until

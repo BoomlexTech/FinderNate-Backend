@@ -8,6 +8,7 @@ import { ApiError } from '../utils/ApiError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { getBlockedUsersFilter } from '../middlewares/blocking.middleware.js';
 import { publicUserPopulate, scrubHiddenLocations } from "../utils/profilePrivacy.utils.js";
+import { allowedTextsOf } from "../utils/contentFilter.utils.js";
 
 /**
  * Enhanced search suggestions that always include user profiles with their posts, reels, and business information
@@ -55,7 +56,7 @@ export const getSearchSuggestions = asyncHandler(async (req, res) => {
         .limit(parseInt(limit))
         .select('keyword');
 
-    const keywords = suggestions.map(s => s.keyword);
+    const keywords = await allowedTextsOf(suggestions.map(s => s.keyword));
 
     // Always include user profiles in search suggestions for better user experience
     const shouldIncludePosts = includeUserPosts === 'true' || includeUserPosts === true || includeUserPosts === '1';

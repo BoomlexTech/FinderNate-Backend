@@ -17,4 +17,6 @@ export const SERVER_CAPABILITIES = Object.freeze([
     'places',
     // Sign-up codes by email as well as SMS (`otpMethod`).
     'signup-otp-method',
+    // Sign-up without a phone number, when the code goes by email.
+    'signup-phone-optional',
 ]);

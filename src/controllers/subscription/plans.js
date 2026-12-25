@@ -50,28 +50,19 @@ export const LEGACY_PLAN_NAMES = {
 
 /**
  * Which paid plan a Cashfree order bought, from the note written on the order
- * when it was created ("FinderNate Pro Subscription") and, failing that, from
- * the amount. Null when it cannot be told.
- *
- * The plan names never contain one another (Basic, Pro, Premium), so a plain
- * "includes" cannot pick the wrong one.
+ * when it was created: "FinderNate Pro Subscription", word for word, as
+ * createSubscriptionOrder has always written it. Null for every other order:
+ * shop orders, ads and listings have notes of their own, and one payment pays
+ * for one thing.
  */
-export const planFromOrderNote = (orderNote, orderAmount) => {
-    const note = String(orderNote || '');
-    const paidPlans = Object.entries(SUBSCRIPTION_PLANS).filter(([, plan]) => plan.price > 0);
+export const planFromOrderNote = (orderNote) => {
+    const name = String(orderNote ?? '').match(/^FinderNate (.+) Subscription$/)?.[1];
+    if (!name) return null;
 
-    const byName = paidPlans.find(([, plan]) => note.includes(plan.name));
-    if (byName) return byName[0];
-
+    const byName = Object.values(SUBSCRIPTION_PLANS).find((plan) => plan.price > 0 && plan.name === name);
     // An order created before Pro and Premium got those names still says
-    // "Small Business" or "Corporate", and Premium's old price (₹999) matches
-    // no plan today, so the amount below could not place it.
-    const byOldName = Object.entries(LEGACY_PLAN_NAMES).find(([oldName]) => note.includes(oldName));
-    if (byOldName) return byOldName[1];
-
-    const paidAmount = Number(orderAmount);
-    const byPrice = paidPlans.filter(([, plan]) => plan.price === paidAmount);
-    return byPrice.length === 1 ? byPrice[0][0] : null;
+    // "Small Business" or "Corporate".
+    return byName?.id ?? LEGACY_PLAN_NAMES[name] ?? null;
 };
 
 /**

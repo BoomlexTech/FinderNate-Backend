@@ -181,16 +181,18 @@ export const getChatMessages = asyncHandler(async (req, res) => {
     });
 
     const e2ee = e2eeEnabled() && !!chat.e2ee?.enabled;
-    // Client item #14: the lock indicator in one-to-one chats, switched by
-    // E2EE_INDICATOR in admin. `e2ee` stays the real state: clients encrypt
-    // and decrypt only on that, never on the indicator.
+    // Client item #14: the lock indicator in one-to-one chats. It says that
+    // nobody else can read the messages, so it is only sent when that is true.
+    // It used to be on for every one-to-one chat, encrypted or not. In admin,
+    // E2EE_INDICATOR can hide it; it can never show it for a chat that is not
+    // encrypted. Clients encrypt and decrypt only on `e2ee`, never on this.
     const indicatorOn = (await getSettingValue('E2EE_INDICATOR', DEFAULT_E2EE_INDICATOR)) !== false;
     return res.status(200).json(
         new ApiResponse(200, {
             messages: messagesWithStatus.reverse(),
             disappearingSeconds: Number(chat.disappearing?.seconds) || 0,
             e2ee,
-            e2eeIndicator: e2ee || (indicatorOn && chat.chatType === 'direct'),
+            e2eeIndicator: e2ee && indicatorOn,
             chatType: chat.chatType,
             participantIds: chat.participants.map(p => p.toString()),
             pagination: {

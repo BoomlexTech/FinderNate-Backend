@@ -10,6 +10,7 @@ import Block from '../models/block.models.js';
 import { notifyActivity } from '../utils/activityNotify.utils.js';
 import { isStoryLive, MAX_STORY_COMMENT_LENGTH } from '../utils/storyEngagement.utils.js';
 import { buildSharedPostSnapshot, recordPostShare } from '../utils/sharedPost.utils.js';
+import { assertTextAllowed } from '../utils/contentFilter.utils.js';
 
 /**
  * Story likes, comments and reposts (Phase 2 #32, #56).
@@ -109,6 +110,7 @@ export const commentOnStory = asyncHandler(async (req, res) => {
     if (content.length > MAX_STORY_COMMENT_LENGTH) throw new ApiError(400, `Comments can be up to ${MAX_STORY_COMMENT_LENGTH} characters`);
     const story = await loadStory(req.params.storyId);
     await assertCanEngage(story, userId);
+    await assertTextAllowed('story comment', { content });
 
     const comment = await StoryComment.create({ storyId: story._id, storyOwnerId: story.userId, userId, content });
     await Story.updateOne({ _id: story._id }, { $inc: { commentsCount: 1 } });
@@ -173,6 +175,7 @@ export const repostToStory = asyncHandler(async (req, res) => {
     const userId = req.user._id;
     const { postId } = req.body || {};
     const caption = typeof req.body?.caption === 'string' ? req.body.caption.trim().slice(0, 200) : '';
+    await assertTextAllowed('story', { caption });
     const snapshot = await buildSharedPostSnapshot(postId, userId);
     const author = await User.findById(snapshot.authorId).select('profileImageUrl').lean();
 

@@ -32,10 +32,12 @@ import ContactRequest from "../../models/contactRequest.models.js";
 import Block from "../../models/block.models.js";
 import Follower from "../../models/follower.models.js";
 import Following from "../../models/following.models.js";
-import Media from "../../models/mediaUser.models.js";
 import { validateUsername } from "../../utils/usernameSuggestions.js";
 import { getFollowStatus } from "../../utils/followEngagement.utils.js";
 import { assertValidPassword } from "./_helpers.js";
+import { assertTextAllowed } from "../../utils/contentFilter.utils.js";
+import { deleteRemainingRows, queueFilesOfAccount } from "../../services/accountDeletion.service.js";
+import { invalidateAuthCache } from "../../middlewares/auth.middleware.js";
 
 const getUserProfile = asyncHandler(async (req, res) => {
     const userId = req.user?._id;
@@ -272,6 +274,9 @@ const updateUserProfile = asyncHandler(async (req, res) => {
             updates[field] = req.body[field];
         }
     }
+
+    const { username, fullName, bio, location, address, link } = updates;
+    await assertTextAllowed('profile', { username, fullName, bio, location, address, link }, req.user);
 
     if (updates.fullName) {
         updates.fullNameLower = updates.fullName.toLowerCase();
@@ -510,23 +515,10 @@ const deleteAccount = asyncHandler(async (req, res) => {
 
     const userId = user._id;
 
-    let mediaCleanup = { deleted: 0, failed: 0, errors: [] };
-    try {
-        const userMedia = await Media.find({ uploadedBy: userId });
-        for (const media of userMedia) {
-            try {
-                const { deleteFromBunny } = await import("../../utils/bunny.js");
-                await deleteFromBunny(media.url);
-                mediaCleanup.deleted++;
-            } catch (err) {
-                mediaCleanup.failed++;
-                mediaCleanup.errors.push({ mediaId: media._id, error: err.message });
-            }
-        }
-        await Media.deleteMany({ uploadedBy: userId });
-    } catch (err) {
-        mediaCleanup.errors.push({ error: 'Failed to clean up media', details: err.message });
-    }
+    // Their files go in the background, a few minutes from now. The links are
+    // written down first: once the rows below are gone nothing knows them. If
+    // that fails nothing has been deleted yet, and the person can try again.
+    const mediaCleanup = { queued: await queueFilesOfAccount(userId), deleted: 0, failed: 0, errors: [] };
 
     // Captured BEFORE the cleanup below pulls this user out of them, so the
     // follow-up pass can still find the conversations they were part of.
@@ -614,6 +606,7 @@ const deleteAccount = asyncHandler(async (req, res) => {
         Following.deleteMany({ userId }),
         Following.deleteMany({ followingId: userId })
     ]);
+    await deleteRemainingRows(userId);
 
     if (userChatIds.length) {
         try {
@@ -675,6 +668,8 @@ const deleteAccount = asyncHandler(async (req, res) => {
     }
 
     await User.findByIdAndDelete(userId);
+    // Or the account would go on working until the cached copy runs out.
+    await invalidateAuthCache(userId);
 
     return res
         .status(200)

@@ -10,8 +10,11 @@ import Message from "../models/message.models.js";
 import Chat from "../models/chat.models.js";
 import mongoose from "mongoose";
 
-/** Reports needed before content is queued for an admin to look at. */
+/** People needed before content is queued for an admin to look at. */
 const REPORT_ESCALATION_THRESHOLD = 3;
+
+/** Enough for the line that names the thing, its text and what the person writes. */
+const MAX_DESCRIPTION = 5000;
 
 // Must include 'under_review' — that is the status reportContent escalates to
 // once REPORT_ESCALATION_THRESHOLD reports exist. It was missing from both the
@@ -20,6 +23,16 @@ const REPORT_ESCALATION_THRESHOLD = 3;
 // could select it, and a moderator could not put a report back into the review
 // queue either. The value has always been in the model enum.
 const REPORT_STATUSES = ['pending', 'under_review', 'reviewed', 'resolved', 'dismissed'];
+
+/**
+ * What a report about an account is about, when it is about one thing of theirs:
+ * the id of a message, a review, a group. The apps name it in the first line of
+ * the description ("Message <id> in chat <id>"); older ones only attach the message.
+ */
+const aboutIdOf = (description, attachedMessages) => {
+    const [firstLine] = description.split('\n');
+    return firstLine.match(/\b[0-9a-f]{24}\b/i)?.[0] ?? attachedMessages?.[0]?.messageId ?? null;
+};
 
 const verifiedAttachments = async (reporterId, reportedId, items) => {
     const rows = items.slice(0, 20).filter(m => m && mongoose.Types.ObjectId.isValid(m.messageId));
@@ -69,7 +82,7 @@ export const reportContent = asyncHandler(async (req, res) => {
     let content, reportData = {
         reporterId: userId,
         reason,
-        description: description?.trim() || "",
+        description: typeof description === 'string' ? description.trim().slice(0, MAX_DESCRIPTION) : "",
         status: 'pending'
     };
 
@@ -112,6 +125,7 @@ export const reportContent = asyncHandler(async (req, res) => {
         if (Array.isArray(req.body.attachedMessages) && req.body.attachedMessages.length) {
             reportData.attachedMessages = await verifiedAttachments(userId, contentId, req.body.attachedMessages);
         }
+        reportData.aboutId = aboutIdOf(reportData.description, reportData.attachedMessages);
     }
 
     // Ensure the same user can't report the same target twice
@@ -119,7 +133,10 @@ export const reportContent = asyncHandler(async (req, res) => {
     if (reportData.reportedPostId) duplicateFilter.reportedPostId = reportData.reportedPostId;
     if (reportData.reportedCommentId) duplicateFilter.reportedCommentId = reportData.reportedCommentId;
     if (reportData.reportedStoryId) duplicateFilter.reportedStoryId = reportData.reportedStoryId;
-    if (reportData.reportedUserId) duplicateFilter.reportedUserId = reportData.reportedUserId;
+    if (reportData.reportedUserId) {
+        duplicateFilter.reportedUserId = reportData.reportedUserId;
+        duplicateFilter.aboutId = reportData.aboutId;
+    }
 
     const existing = await Report.findOne(duplicateFilter).lean();
     if (existing) {
@@ -144,8 +161,9 @@ export const reportContent = asyncHandler(async (req, res) => {
             deleteFilter = { reportedUserId: contentId };
         }
 
-        // Count total reports for this content
-        reportCount = await Report.countDocuments(deleteFilter);
+        // Count the people, not the reports: one person can report several
+        // messages of the same account.
+        reportCount = (await Report.distinct('reporterId', deleteFilter)).length;
 
         // Reports are ESCALATED for review, never auto-actioned.
         //

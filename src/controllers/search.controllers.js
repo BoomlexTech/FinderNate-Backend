@@ -10,6 +10,7 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 import { isTypesenseEnabled } from '../config/typesense.config.js';
 import { getBlockedUsersFilter } from '../middlewares/blocking.middleware.js';
 import { filterBusinessPostsByPaymentPlan, bulkCheckActivePaymentPlans } from '../utils/businessPlan.utils.js';
+import { allowedTextsOf } from '../utils/contentFilter.utils.js';
 import {
     instantSearch as tsInstantSearch,
     searchProfiles as tsSearchProfiles,
@@ -320,7 +321,7 @@ export const instantSearch = asyncHandler(async (req, res) => {
         .limit(6)
         .select('keyword')
         .lean()
-        .then((rows) => rows.map((r) => r.keyword))
+        .then((rows) => allowedTextsOf(rows.map((r) => r.keyword)))
         .catch(() => []);
 
     let data = null;

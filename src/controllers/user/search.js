@@ -5,6 +5,7 @@ import { ApiResponse } from "../../utils/ApiResponse.js";
 import Business from "../../models/business.models.js";
 import SearchSuggestion from "../../models/searchSuggestion.models.js";
 import { addBadgesToUsers } from "../../utils/userBadge.utils.js";
+import { allowedTextsOf } from "../../utils/contentFilter.utils.js";
 import {
     generateRealtimeUsernameSuggestions,
     isUsernameAvailable,
@@ -218,7 +219,9 @@ const getPopularSearches = asyncHandler(async (req, res) => {
             .limit(limit)
             .select('keyword searchCount');
 
-        const formattedResults = popularSearches.map(search => ({
+        // What people type into the search box is shown to everybody here.
+        const allowed = new Set(await allowedTextsOf(popularSearches.map(search => search.keyword)));
+        const formattedResults = popularSearches.filter(search => allowed.has(search.keyword)).map(search => ({
             keyword: search.keyword,
             searchCount: search.searchCount
         }));

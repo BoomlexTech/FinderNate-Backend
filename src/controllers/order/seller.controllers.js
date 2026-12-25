@@ -3,6 +3,7 @@ import { ApiError } from "../../utils/ApiError.js";
 import { ApiResponse } from "../../utils/ApiResponse.js";
 import Order from "../../models/order.models.js";
 import { sendOrderNotification, populateOrderFor } from "./helpers.js";
+import { assertTextAllowed } from "../../utils/contentFilter.utils.js";
 
 const VALID_REJECTION_REASONS = ['out_of_stock', 'price_change', 'invalid_address', 'need_clarification', 'certificate_required', 'other'];
 
@@ -261,6 +262,8 @@ export const rateBuyer = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Order must be delivered or confirmed to rate the buyer");
     }
     if (order.sellerRating) throw new ApiError(400, "You have already rated this buyer");
+    // Shown to everybody on the buyer's profile.
+    await assertTextAllowed("review", { review });
 
     order.sellerRating = rating;
     order.sellerReview = review;

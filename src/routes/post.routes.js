@@ -23,6 +23,7 @@ import {
     updatePostInteractionSettings,
     updatePostCover,
 } from "../controllers/post.controllers.js";
+import { checkPostText } from "../controllers/post/postText.js";
 import { pinComment, unpinComment } from "../controllers/comment.controllers.js";
 import { markNotInterested, undoNotInterested } from "../controllers/discovery.controllers.js";
 import { listCollections, createCollection, renameCollection, deleteCollection, addToCollection, removeFromCollection } from "../controllers/collections.controllers.js";
@@ -59,12 +60,13 @@ const mediaUpload = upload.fields([
 
 // requirePostQuota (Free business accounts: monthly post cap) must stay after
 // verifyJWT and before the controller, so a refused request uploads nothing.
-// Any new route that creates a Post has to carry it too.
-router.route("/create/normal").post(mediaUpload, verifyJWT, requirePostQuota(), createNormalPost);
-router.route("/create/tweet").post(mediaUpload, verifyJWT, requirePostQuota(), createTweetPost);
-router.route("/create/service").post(mediaUpload, verifyJWT, requirePostQuota(), createServicePost);
-router.route("/create/product").post(mediaUpload, verifyJWT, requirePostQuota(), createProductPost);
-router.route("/create/business").post(mediaUpload, verifyJWT, requirePostQuota(), createBusinessPost);
+// Any new route that creates a Post has to carry it too. The same goes for
+// checkPostText, which refuses words that are not allowed.
+router.route("/create/normal").post(mediaUpload, verifyJWT, requirePostQuota(), checkPostText, createNormalPost);
+router.route("/create/tweet").post(mediaUpload, verifyJWT, requirePostQuota(), checkPostText, createTweetPost);
+router.route("/create/service").post(mediaUpload, verifyJWT, requirePostQuota(), checkPostText, createServicePost);
+router.route("/create/product").post(mediaUpload, verifyJWT, requirePostQuota(), checkPostText, createProductPost);
+router.route("/create/business").post(mediaUpload, verifyJWT, requirePostQuota(), checkPostText, createBusinessPost);
 
 // Batch post creation - up to 6 posts at once with mixed content types
 const batchMediaUpload = upload.fields(
@@ -74,7 +76,7 @@ const batchMediaUpload = upload.fields(
         { name: `post_${i}_thumbnail`, maxCount: 1 },
     ]).flat()
 );
-router.route("/create/batch").post(batchMediaUpload, verifyJWT, requirePostQuota(batchPostCount), createBatchPosts);
+router.route("/create/batch").post(batchMediaUpload, verifyJWT, requirePostQuota(batchPostCount), checkPostText, createBatchPosts);
 router.route("/user/:userId/profile").get(verifyJWT, getUserProfilePosts);
 // Viewing a profile's tabs is browsing, so a signed-out visitor may do it —
 // but only now that getProfileTabContent actually enforces privacy. Until

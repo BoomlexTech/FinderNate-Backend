@@ -1,4 +1,4 @@
-import { SETTING_KEY_TYPES } from '../../constants/settings.js';
+import { SETTING_KEY_TYPES, LISTS_THAT_MAY_BE_EMPTY } from '../../constants/settings.js';
 
 /**
  * Validates that `value` matches the expected type for `key`.
@@ -13,6 +13,9 @@ export function validateSettingValue(key, value) {
     // Lists (Phase 2): a non-empty array of strings or of non-negative numbers.
     if (expectedType === 'string[]' || expectedType === 'number[]') {
         const itemType = expectedType.slice(0, -2);
+        if (Array.isArray(value) && value.length === 0 && LISTS_THAT_MAY_BE_EMPTY.includes(key)) {
+            return { valid: true };
+        }
         if (!Array.isArray(value) || value.length === 0 || value.length > 100) {
             return { valid: false, message: `'${key}' expects a list of 1 to 100 ${itemType}s` };
         }

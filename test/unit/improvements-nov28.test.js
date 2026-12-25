@@ -159,21 +159,19 @@ test('#8 Google Play: Basic is a product of its own; Pro and Premium keep their 
 });
 
 test('#8 a Cashfree order is matched to its plan by the name on it', () => {
-    assert.equal(planFromOrderNote('FinderNate Basic Subscription', 9), 'basic');
-    assert.equal(planFromOrderNote('FinderNate Pro Subscription', 19), 'small_business');
-    assert.equal(planFromOrderNote('FinderNate Premium Subscription', 29), 'corporate');
-    // The name wins over the amount.
-    assert.equal(planFromOrderNote('FinderNate Premium Subscription', 9), 'corporate');
-    // No usable note: the amount, when it names exactly one plan.
-    assert.equal(planFromOrderNote('', 9), 'basic');
-    assert.equal(planFromOrderNote(undefined, 19), 'small_business');
-    assert.equal(planFromOrderNote('', 500), null);
+    assert.equal(planFromOrderNote('FinderNate Basic Subscription'), 'basic');
+    assert.equal(planFromOrderNote('FinderNate Pro Subscription'), 'small_business');
+    assert.equal(planFromOrderNote('FinderNate Premium Subscription'), 'corporate');
+    // Only an order that says so is a plan order: the amount alone proves nothing
+    // (test/unit/plan-orders.test.js).
+    assert.equal(planFromOrderNote(''), null);
+    assert.equal(planFromOrderNote(undefined), null);
+    assert.equal(planFromOrderNote('FinderNate Free Subscription'), null);
 });
 
 test('#8 an order paid under the old plan names is still recognised', () => {
-    assert.equal(planFromOrderNote('FinderNate Small Business Subscription', 19), 'small_business');
-    // Old Corporate price: no plan costs ₹999 today, the name still places it.
-    assert.equal(planFromOrderNote('FinderNate Corporate Subscription', 999), 'corporate');
+    assert.equal(planFromOrderNote('FinderNate Small Business Subscription'), 'small_business');
+    assert.equal(planFromOrderNote('FinderNate Corporate Subscription'), 'corporate');
 });
 
 test('#8 limit messages name the right plans', () => {

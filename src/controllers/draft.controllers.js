@@ -11,7 +11,7 @@ import { redisClient } from '../config/redis.config.js';
 // may only reference those (or ones it already had), because deleting a
 // draft deletes its media from the CDN: accepting any URL would let someone
 // delete files that belong to other people.
-const issuedKey = (userId) => `fn:draftmedia:${userId}`;
+export const issuedKey = (userId) => `fn:draftmedia:${userId}`;
 const ISSUED_TTL_SECONDS = 30 * 24 * 60 * 60;
 
 const keepOwnedMedia = async (media, userId, existing = []) => {

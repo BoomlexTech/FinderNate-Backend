@@ -16,6 +16,8 @@ import { startPhase4Jobs } from './jobs/phase4.job.js';
 import { startPhase5Jobs } from './jobs/phase5.job.js';
 import { startAppReleaseWatchJob } from './jobs/appReleaseWatch.job.js';
 import { startStreamEncodingJob } from './jobs/streamEncoding.job.js';
+import { startReportMailJob } from './jobs/reportMail.job.js';
+import { startFileRemovalJob } from './jobs/fileRemoval.job.js';
 import { startCreatorWorker } from './queues/creatorQueue.js';
 import { startLikeWorker } from './queues/likeQueue.js';
 // import { seedLikesToRedis } from './scripts/seedLikesToRedis.js';
@@ -99,6 +101,8 @@ connectDB()
             startPhase5Jobs();
             startAppReleaseWatchJob();
             startStreamEncodingJob();
+            startReportMailJob();
+            startFileRemovalJob();
             startCreatorWorker().catch((e) => console.error('[creator] worker did not start:', e?.message || e));
             startLikeWorker();
         });

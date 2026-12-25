@@ -36,9 +36,8 @@ import { playRowStillRenews } from './googlePlay.js';
 import { publicApiUrl } from '../../utils/publicUrls.js';
 
 // Which plan a Cashfree order was actually for. Derived from the order note we
-// set at creation time, falling back to the amount paid — never from the client.
-const resolvePlanFromCashfreeOrder = (cfOrder) =>
-    planFromOrderNote(cfOrder?.order_note, cfOrder?.order_amount);
+// set at creation time — never from the client.
+const resolvePlanFromCashfreeOrder = (cfOrder) => planFromOrderNote(cfOrder?.order_note);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Single activation path, shared by the success-page verify call and the S2S

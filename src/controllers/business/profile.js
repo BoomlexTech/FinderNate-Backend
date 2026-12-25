@@ -13,6 +13,7 @@ import { BUSINESS_CATEGORIES, extractTagsFromText } from "./helpers.js";
 import { cancelBoostsForPost } from "../../utils/boostServing.js";
 import { normalizeSocialLinks, withProtocol, isWebLink } from "../../utils/socialLinks.utils.js";
 import { assertContactsVerifiedForBusiness } from "./switch.js";
+import { assertTextAllowed } from "../../utils/contentFilter.utils.js";
 
 // Adds https:// to the website fields when the person typed "mysite.com", so the
 // form no longer fails with "Invalid website URL" for an ordinary address.
@@ -115,6 +116,8 @@ export const createBusinessProfile = asyncHandler(async (req, res) => {
     if (contact && contact.socialMedia !== undefined) {
         contact.socialMedia = normalizeSocialLinks(contact.socialMedia);
     }
+
+    await assertTextAllowed("business", { businessName, businessType, description, subcategory, tags, location, website }, existingBusiness?.toObject());
 
     if (trimmedBusinessName) {
         const existingBusinessByName = await Business.findOne({ businessName: trimmedBusinessName });
@@ -485,6 +488,8 @@ export const updateBusinessProfile = asyncHandler(async (req, res) => {
         aadhaarNumber,
         showSocialLinks
     } = req.body;
+
+    await assertTextAllowed("business", { businessName, businessType, description, subcategory, tags, location, website }, business.toObject());
 
     if (showSocialLinks !== undefined) {
         if (typeof showSocialLinks !== 'boolean') {
@@ -869,6 +874,7 @@ export const updateBusinessCategory = asyncHandler(async (req, res) => {
     }
 
     let business = await Business.findOne({ userId });
+    await assertTextAllowed("business", { subcategory }, { subcategory: business?.subcategory });
 
     if (!business) {
         // Setting a category with no business yet creates one and turns

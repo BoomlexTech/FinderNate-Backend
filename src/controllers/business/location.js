@@ -6,6 +6,7 @@ import { asyncHandler } from "../../utils/asyncHandler.js";
 import mongoose from "mongoose";
 import { BUSINESS_CATEGORIES, calculateDistance } from "./helpers.js";
 import { stripKycForPublic } from "../../utils/businessPrivacy.utils.js";
+import { assertTextAllowed } from "../../utils/contentFilter.utils.js";
 
 // PATCH /api/v1/business/live-location
 export const updateLiveLocation = asyncHandler(async (req, res) => {
@@ -24,6 +25,7 @@ export const updateLiveLocation = asyncHandler(async (req, res) => {
     if (!business) {
         throw new ApiError(404, "Business profile not found");
     }
+    await assertTextAllowed("business", { address }, { address: business.location?.address });
 
     business.location = {
         ...business.location,

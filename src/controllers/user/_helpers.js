@@ -87,6 +87,18 @@ export const normalizePhone = (phone, defaultCountryCode = '+91') => {
     return `+${digits}`;
 };
 
+/**
+ * The number typed at sign-up, normalised, or '' when there is none.
+ *
+ * A number is not needed when the code goes by email. A form that was left empty
+ * may still send the country code it starts with ("+91"): that is at most four
+ * digits, and not a number.
+ */
+export const signupPhoneOf = (phone) => {
+    const normalized = normalizePhone(phone);
+    return normalized.length > 5 ? normalized : '';
+};
+
 const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
