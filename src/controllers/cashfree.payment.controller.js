@@ -1,12 +1,10 @@
 import {
     generateCashfreeOrderId,
     createCashfreeOrder,
-    getCashfreeOrderStatus,
-    getCashfreePayments,
     buildCashfreeCheckoutUrl,
 } from "../config/cashfree.config.js";
 import { requireCashfreeWebhookSignature } from "../utils/cashfreeWebhook.utils.js";
-import { assertTransactionBelongsToOrder } from "../utils/paymentVerification.utils.js";
+import { completeOrderFromVerify, completeOrderFromWebhook } from "../utils/paymentSettlement.utils.js";
 // Guest checkout is shared with the shareable-link flow (payments.controllers.js).
 // ONE implementation of the validators, of account creation and of the
 // auto-refund — see utils/guestCheckout.utils.js for why a second copy is not
@@ -17,7 +15,6 @@ import {
     assertGuestEmailUnclaimed,
     recordGuestConsent,
     GUEST_CONSENT_SOURCE,
-    settleGuestOrder,
     describeGuestAccount,
 } from "../utils/guestCheckout.utils.js";
 import { isOnlineStoreListing } from "./onlineStoreProducts.controllers.js";
@@ -37,7 +34,6 @@ import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import Order from "../models/order.models.js";
 import PaymentLink from "../models/paymentLink.models.js";
-import EscrowWallet from "../models/escrowWallet.models.js";
 import Post from "../models/userPost.models.js";
 import { User } from "../models/user.models.js";
 import { publicApiUrl } from "../utils/publicUrls.js";
@@ -401,135 +397,13 @@ export const verifyOnlineStorePayment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "txnId (cashfreeOrderId) and orderId are required");
     }
 
-    const order = await Order.findById(orderId);
+    const order = await Order.findById(String(orderId));
     if (!order) throw new ApiError(404, "Order not found");
 
-    // Idempotency — already confirmed
-    if (['paid', 'held', 'released'].includes(order.paymentStatus)) {
-        // The payment is confirmed, so a guest order still missing its buyer
-        // gets one here — this call is what heals the case where the webhook
-        // marked the order paid but the account creation did not run or failed.
-        // No-op once buyerId is set. The escrow credit is already in place on
-        // this branch (the execution that banked the payment wrote it), so an
-        // auto-refund can go straight out.
-        const settled = await settleGuestOrder(order);
-        // Read the account state back rather than assuming this call created it:
-        // on the common webhook-races-verify ordering the other execution did,
-        // and the buyer still has to be told.
-        const guest = await describeGuestAccount(order);
-        // Re-read after an auto-refund: `order` was loaded before it ran.
-        const shown = settled.orphaned ? (await Order.findById(order._id)) || order : order;
-        return res.status(200).json(
-            new ApiResponse(200, {
-                order: publicOrderView(shown),
-                ...guest
-            }, "Payment already verified")
-        );
-    }
-
-    // Check Cashfree
-    let cfOrder;
-    try {
-        cfOrder = await getCashfreeOrderStatus(cashfreeOrderId);
-    } catch {
-        throw new ApiError(400, "Failed to fetch order status from Cashfree");
-    }
-
-    // Bind the transaction to THIS order before believing anything it says.
-    // This route is public and the transaction id comes from the request body, so
-    // without this a caller could quote their own real ₹1 PAID transaction against
-    // any other pending order and settle it for free. Same rule as the escrow
-    // verify path — deliberately the same helper, not a second copy that can drift.
-    assertTransactionBelongsToOrder(cfOrder, order);
-
-    if (cfOrder?.order_status !== 'PAID') {
-        order.paymentStatus = 'failed';
-        order.orderStatus   = 'payment_pending';
-        await order.save();
-        throw new ApiError(400, `Payment not completed. Status: ${cfOrder?.order_status || 'unknown'}`);
-    }
-
-    // Fetch Cashfree payment ID (non-critical)
-    let cfPaymentId = null;
-    try {
-        const payments = await getCashfreePayments(cashfreeOrderId);
-        const paid = payments?.find?.(p => p.payment_status === 'SUCCESS');
-        cfPaymentId = paid?.cf_payment_id?.toString() || null;
-    } catch { /* non-critical */ }
-
-    // Atomic update — races safely with the webhook.
-    // cashfreeOrderId is deliberately NOT written here: it is set at order creation
-    // and is the value just validated against, so rewriting it from a request body
-    // would let a caller re-aim the order at a transaction of their choosing.
-    const updated = await Order.findOneAndUpdate(
-        { _id: order._id, paymentStatus: 'pending' },
-        {
-            cashfreePaymentId: cfPaymentId,
-            paymentStatus: 'paid',
-            orderStatus:   'payment_received'
-        },
-        { new: true }
-    );
-
-    if (!updated) {
-        // Webhook already processed it — including the escrow credit, so a
-        // refund can go out immediately if the back-fill finds a collision.
-        const refreshed = await Order.findById(order._id);
-        const settled = await settleGuestOrder(refreshed);
-        const guest = await describeGuestAccount(refreshed);
-        // Re-read after an auto-refund: `refreshed` predates it.
-        const shown = settled.orphaned ? (await Order.findById(refreshed._id)) || refreshed : refreshed;
-        return res.status(200).json(
-            new ApiResponse(200, {
-                order: publicOrderView(shown),
-                ...guest
-            }, "Payment verified")
-        );
-    }
-
-    await PaymentLink.findByIdAndUpdate(
-        order.paymentLinkId,
-        { status: 'paid', paidAt: new Date() }
-    );
-
-    // Payment is CONFIRMED — create the guest's account now (never at order
-    // creation), attach it, send the "set your password" claim, and auto-refund
-    // the rare order that cannot be given a buyer.
-    //
-    // THIS IS THE FIX FOR ORDERS THAT USED TO SETTLE OWNERLESS. The store flow
-    // creates guest orders with buyerId:null and used to stop right after the
-    // escrow credit: no account, no marker, nothing flagged. The buyer ended up
-    // with no order history, no way to confirm delivery, no way to dispute and
-    // no invoice, while their money sat in escrow indefinitely.
-    //
-    // settleGuestOrder owns the ORDERING, which is not interchangeable: the
-    // back-fill runs BEFORE the escrow write (the ledger row copies
-    // order.buyerId at write time, so crediting first stamps the row with null)
-    // and the refund runs AFTER it (it unwinds the entry the credit just made).
-    // Identical sequence to the shareable flow, from the same module — the only
-    // difference is that this flow records a credit where that one records a
-    // hold. Idempotent in every ordering: account creation and the claim
-    // message are both gated on winning one atomic conditional update.
-    const settled = await settleGuestOrder(updated, async () => {
-        // Without this row admin can neither release nor refund the sale, so a
-        // failure here must be visible in the logs — but it must not fail the
-        // payment response either, and it must not stop the buyer getting an
-        // account.
-        try {
-            const wallet = await EscrowWallet.getWallet();
-            await wallet.creditPayment(updated, updated.amount, `Store payment for order ${updated.orderNumber}`);
-        } catch (walletError) {
-            console.error(`[Cashfree store verify] Failed to record escrow credit for order ${updated.orderNumber}:`, walletError);
-        }
-    });
-
-    const guest = await describeGuestAccount(updated);
-
-    // An auto-refund just moved this order to refunded/refunded, so the
-    // in-memory snapshot taken before it is stale — report what the database
-    // says, or the page tells the buyer their payment succeeded while the money
-    // is on its way back.
-    const shown = settled.orphaned ? (await Order.findById(updated._id)) || updated : updated;
+    const shown = await completeOrderFromVerify(order, cashfreeOrderId);
+    // Also when the webhook was first: the buyer still has to be told about the
+    // account that was made for them.
+    const guest = await describeGuestAccount(shown);
 
     return res.status(200).json(
         new ApiResponse(200, {
@@ -547,61 +421,7 @@ export const cashfreeWebhook = asyncHandler(async (req, res) => {
     // Signature is mandatory — it is the only authentication this route has.
     if (!requireCashfreeWebhookSignature(req, res, '[Cashfree store webhook]')) return;
 
-    const payload       = req.body;
-    const cfOrderId     = payload?.data?.order?.order_id;
-    const orderStatus   = payload?.data?.order?.order_status;
-    const cfPaymentId   = payload?.data?.payment?.cf_payment_id?.toString();
-    const paymentStatus = payload?.data?.payment?.payment_status;
-
-    if (orderStatus !== 'PAID' || paymentStatus !== 'SUCCESS' || !cfOrderId) {
-        return res.status(200).json({ status: 'ok' });
-    }
-
-    const order = await Order.findOne({ cashfreeOrderId: cfOrderId });
-    if (!order) {
-        return res.status(200).json({ status: 'ok' });
-    }
-
-    if (order.paymentStatus !== 'pending') {
-        // A repeat delivery of a webhook we have already banked. Still worth a
-        // pass at the guest settlement: it is a no-op once buyerId is set, and
-        // it is the retry for a first delivery whose account creation failed.
-        // The escrow credit is already written on this branch, so a refund can
-        // go out.
-        await settleGuestOrder(order);
-        return res.status(200).json({ status: 'ok' });
-    }
-
-    const updated = await Order.findOneAndUpdate(
-        { _id: order._id, paymentStatus: 'pending' },
-        {
-            cashfreePaymentId: cfPaymentId || null,
-            paymentStatus: 'paid',
-            orderStatus:   'payment_received'
-        },
-        { new: true }
-    );
-
-    if (updated) {
-        await PaymentLink.findByIdAndUpdate(
-            order.paymentLinkId,
-            { status: 'paid', paidAt: new Date() }
-        );
-        // Confirmed payment — this is the other place a store order becomes
-        // paid, and it may run before, after, or alongside the verify call. The
-        // same pipeline runs here, and it is safe in every ordering: the
-        // account is created at most once and the claim link sent at most once,
-        // both gated on winning one atomic conditional update. Back-fill before
-        // the escrow credit, auto-refund after it — see settleGuestOrder.
-        await settleGuestOrder(updated, async () => {
-            try {
-                const wallet = await EscrowWallet.getWallet();
-                await wallet.creditPayment(updated, updated.amount, `Store payment for order ${updated.orderNumber}`);
-            } catch (walletError) {
-                console.error(`[Cashfree store webhook] Failed to record escrow credit for order ${updated.orderNumber}:`, walletError);
-            }
-        });
-    }
+    await completeOrderFromWebhook(req.body);
 
     return res.status(200).json({ status: 'ok' });
 });

@@ -122,7 +122,8 @@ export const createCashfreeOrder = async ({
 };
 
 // ── Get Cashfree order status ───────────────────────────────────────────────────
-// state: 'ACTIVE' | 'PAID' | 'EXPIRED' | 'CANCELLED'
+// order_status: 'ACTIVE' | 'PAID' | 'EXPIRED' | 'TERMINATED' | 'TERMINATION_REQUESTED'
+// EXPIRED can still become PAID, when an attempt that began in time succeeds later.
 export const getCashfreeOrderStatus = async (orderId) => {
     const response = await axios.get(`${BASE_URL}/orders/${orderId}`, {
         headers: cfHeaders()
@@ -138,6 +139,14 @@ export const getCashfreeRefund = async (orderId, refundId) => {
     return response.data; // single refund object
 };
 
+// ── Get every refund of an order, also those made by hand in the dashboard ─────
+export const getCashfreeRefunds = async (orderId) => {
+    const response = await axios.get(`${BASE_URL}/orders/${orderId}/refunds`, {
+        headers: cfHeaders()
+    });
+    return response.data; // array of refund objects
+};
+
 // ── Create a refund for an order ───────────────────────────────────────────────
 export const createCashfreeRefund = async (orderId, refundId, amount, note = 'Admin initiated refund') => {
     const response = await axios.post(
@@ -148,7 +157,8 @@ export const createCashfreeRefund = async (orderId, refundId, amount, note = 'Ad
             refund_note: note,
             refund_speed: 'STANDARD'
         },
-        { headers: cfHeaders() }
+        // Without a limit a refund could stay "in progress" for good, and nobody would hear of it.
+        { headers: cfHeaders(), timeout: 20000 }
     );
     return response.data; // single refund object with refund_status
 };

@@ -133,6 +133,7 @@ const listOf = (value) => (isPlain(value) && value.$each ? value.$each : [value]
 const UPDATES = {
     $set: (doc, path, value) => write(doc, path, value),
     $unset: (doc, path) => write(doc, path, undefined),
+    $currentDate: (doc, path) => write(doc, path, new Date()),
     $inc: (doc, path, value) => write(doc, path, (read(doc, path) || 0) + value),
     $push: (doc, path, value) => write(doc, path, [...(read(doc, path) || []), ...listOf(value)]),
     $addToSet: (doc, path, value) => {

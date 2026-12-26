@@ -26,6 +26,8 @@ import { PAID_TIERS, tierHasCalling } from '../../utils/planLimits.js';
 import {
     addOneMonth,
     findRedemption,
+    isEntitledNow,
+    isLostRace,
     isPossiblyBillingAppleSubscription,
     isPossiblyBillingPlaySubscription,
     isRenewingAppleSubscription,
@@ -33,11 +35,13 @@ import {
     periodEnd,
     persistActivation,
     planChangeMessage,
+    planRank,
     toPublicSubscription
 } from './activation.js';
 import { playRowStillRenews } from './googlePlay.js';
 import { appleRowStillRenews, appleStillTrying } from './appStoreStatus.js';
 import { publicApiUrl } from '../../utils/publicUrls.js';
+import { sendAdminAlertOnce } from '../../utils/adminAlert.utils.js';
 
 // Which plan a Cashfree order was actually for. Derived from the order note we
 // set at creation time — never from the client.
@@ -58,7 +62,7 @@ const carriedOver = (subscription, until) => {
 // ourselves: which plan was bought, how much was actually paid, and which
 // account paid it. The client only ever gets to say "please check this order".
 // ─────────────────────────────────────────────────────────────────────────────
-const activateSubscriptionForOrder = async ({ cfOrder, cfPaymentId, expectedUserId = null, expectedPlan = null }) => {
+const activateOnce = async ({ cfOrder, cfPaymentId, expectedUserId = null, expectedPlan = null }) => {
     // ── Which plan did this payment actually buy? ─────────────────────────────
     const plan = resolvePlanFromCashfreeOrder(cfOrder);
     if (!plan) {
@@ -119,12 +123,33 @@ const activateSubscriptionForOrder = async ({ cfOrder, cfPaymentId, expectedUser
         throw new ApiError(400, 'This payment has already been used to activate a subscription');
     }
 
+    // ── A payment that came late must not take a better plan away ──────────────
+    // Somebody whose UPI request hangs picks a higher plan and pays for that. When the
+    // first request is approved after all, this used to be the newest payment and win.
+    // A downgrade on purpose is an order made after the higher plan was last paid for.
+    const now = new Date();
+    if (
+        isEntitledNow(subscription, now) &&
+        planRank(subscription.plan) > planRank(plan) &&
+        new Date(subscription.lastPaidAt || subscription.startDate) > new Date(cfOrder.created_at)
+    ) {
+        console.error(`[Cashfree subscription] Late payment ${cfOrder.order_id} for ${plan}, but user ${user._id} has ${subscription.plan} since`);
+        sendAdminAlertOnce(`late-plan:${cfOrder.order_id}`, {
+            subject: `[Action required] Refund plan payment ${cfOrder.order_id}`,
+            title: 'A plan payment has to be refunded',
+            intro: `This payment for the ${planDetails.name} plan arrived after the buyer had moved to a higher plan, so it was not used. Refund it in Cashfree.`,
+            details: [['Cashfree order', cfOrder.order_id], ['Amount', `₹${paidAmount}`], ['User id', user._id]],
+        }).catch(() => {});
+        throw new ApiError(409,
+            `This payment was for the ${planDetails.name} plan, but you have moved to the ${SUBSCRIPTION_PLANS[subscription.plan]?.name || 'higher'} plan since. ` +
+            'Your plan has not changed. Please contact support to have this payment refunded.');
+    }
+
     // ── Extend, never replace ─────────────────────────────────────────────────
     // Renewing early used to reset endDate to now + 1 month, deleting the days
     // the user had already paid for. The month goes onto the end of the plan they are
     // ON: after Apple has charged for a lower plan a few hours early, the row already
     // runs to the end of that one, and nobody has paid for a second month of this one.
-    const now = new Date();
     const runsUntil = subscription ? periodEnd(subscription) : null;
     const stillRunningSamePlan =
         subscription &&
@@ -166,6 +191,17 @@ const activateSubscriptionForOrder = async ({ cfOrder, cfPaymentId, expectedUser
     });
 
     return { user, plan, subscription: saved, business, alreadyApplied: false, previousEntitledPlan };
+};
+
+// The webhook and the success page often arrive together, and for a first plan both try to
+// make the row. The one that loses looks again, and finds the payment already used.
+const activateSubscriptionForOrder = async (payment) => {
+    try {
+        return await activateOnce(payment);
+    } catch (error) {
+        if (!isLostRace(error)) throw error;
+        return activateOnce(payment);
+    }
 };
 
 export const createSubscriptionOrder = asyncHandler(async (req, res) => {
@@ -315,13 +351,23 @@ export const verifySubscriptionPayment = asyncHandler(async (req, res) => {
 
     const isSuccess = cfOrder?.order_status === 'PAID';
 
-    let cfPaymentId = cashfreeOrderId;
+    // One payment gives one month, and the payment id is what that is remembered by. So
+    // it is never replaced by the id from the request, which can be written in many ways
+    // that Cashfree takes for the same order (CF-1, CF-1?a, CF-1?b): each used to look
+    // like a new payment and give another month. Without the id nothing is given here;
+    // the webhook does it, or the next try.
+    let cfPaymentId = null;
     if (isSuccess) {
         try {
-            const payments = await getCashfreePayments(cashfreeOrderId);
-            const paid = payments?.find?.(p => p.payment_status === 'SUCCESS');
-            if (paid?.cf_payment_id) cfPaymentId = paid.cf_payment_id.toString();
-        } catch { /* non-critical */ }
+            const payments = await getCashfreePayments(cfOrder.order_id);
+            cfPaymentId = payments?.find?.(p => p.payment_status === 'SUCCESS')?.cf_payment_id?.toString();
+        } catch { /* answered below */ }
+        // 503: the app tries again and keeps the order, and nobody is told that a payment
+        // which has arrived has failed.
+        if (!cfPaymentId) {
+            throw new ApiError(503,
+                'Your payment has arrived, but we could not finish activating your plan yet. Please do not pay again. Check again in a few minutes.');
+        }
     }
 
     PaymentLogger.logPaymentVerification(userId.toString(), cfPaymentId, cashfreeOrderId, isSuccess);
@@ -380,11 +426,12 @@ export const subscriptionWebhook = asyncHandler(async (req, res) => {
 
     const payload       = req.body;
     const cfOrderId     = payload?.data?.order?.order_id;
-    const orderStatus   = payload?.data?.order?.order_status;
     const cfPaymentId   = payload?.data?.payment?.cf_payment_id?.toString();
     const paymentStatus = payload?.data?.payment?.payment_status;
 
-    if (orderStatus !== 'PAID' || paymentStatus !== 'SUCCESS' || !cfOrderId) {
+    // Not data.order.order_status: Cashfree's payload has no such field, and asking
+    // for it here meant that every payment was ignored.
+    if (paymentStatus !== 'SUCCESS' || !cfOrderId) {
         return res.status(200).json({ success: true });
     }
 
@@ -398,7 +445,8 @@ export const subscriptionWebhook = asyncHandler(async (req, res) => {
     try {
         const cfOrder = await getCashfreeOrderStatus(cfOrderId);
         if (cfOrder?.order_status !== 'PAID') {
-            return res.status(200).json({ success: true });
+            // The payment succeeded, so the order will say so in a moment.
+            throw new ApiError(503, `Cashfree still says ${cfOrder?.order_status}`);
         }
 
         const { user, plan, subscription, alreadyApplied } = await activateSubscriptionForOrder({
@@ -411,10 +459,15 @@ export const subscriptionWebhook = asyncHandler(async (req, res) => {
             MetricsCollector.recordPaymentSuccess(SUBSCRIPTION_PLANS[plan].price, plan);
         }
     } catch (activationError) {
-        // Never 500 back at Cashfree — that just triggers redelivery of a
-        // payload we have already logged. Surface it for reconciliation instead.
         ErrorLogger.logPaymentGatewayError('webhook', cfOrderId, activationError);
         console.error(`[Cashfree subscription webhook] Activation failed for order ${cfOrderId}:`, activationError?.message || activationError);
+        // A refusal is final (another amount, not a plan): sending it again changes
+        // nothing. Anything else is a passing fault, and for a buyer who has left the
+        // page this webhook is the only thing that gives the plan. Sent again it is
+        // given once.
+        if (!(activationError instanceof ApiError) || activationError.statusCode >= 500) {
+            return res.status(503).json({ success: false });
+        }
     }
 
     return res.status(200).json({ success: true });

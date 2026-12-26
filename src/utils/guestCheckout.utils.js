@@ -516,9 +516,11 @@ const flagGuestOrderForAdmin = async (order, reason) => {
 const refundOrphanedGuestOrder = async (orderId) => {
     try {
         const now = new Date();
+        const refundId = generateCashfreeRefundId();
 
         // Claim the work. Conditional on the order still being unattached, still
-        // holding money, and still pending a refund.
+        // holding money, and still pending a refund. The refund id is stored before
+        // Cashfree is asked, so it can be looked up if the answer never comes.
         const claimed = await Order.findOneAndUpdate(
             {
                 _id: orderId,
@@ -528,7 +530,9 @@ const refundOrphanedGuestOrder = async (orderId) => {
             },
             {
                 $set: {
+                    refundId,
                     'guestSettlement.status': 'auto_refund_in_progress',
+                    'guestSettlement.refundId': refundId,
                     'guestSettlement.startedAt': now
                 }
             },
@@ -543,7 +547,6 @@ const refundOrphanedGuestOrder = async (orderId) => {
             return;
         }
 
-        const refundId = claimed.refundId || generateCashfreeRefundId();
         let refundStatus = null;
 
         try {
@@ -567,8 +570,8 @@ const refundOrphanedGuestOrder = async (orderId) => {
         }
 
         const refundedAt = new Date();
-        await Order.updateOne(
-            { _id: claimed._id },
+        const { modifiedCount } = await Order.updateOne(
+            { _id: claimed._id, 'guestSettlement.status': 'auto_refund_in_progress' },
             {
                 $set: {
                     refundId,
@@ -594,13 +597,16 @@ const refundOrphanedGuestOrder = async (orderId) => {
         // like a refund that failed. refundFunds() throws when the hold is not
         // there (e.g. a flow that never held), which is not an error worth
         // escalating — the reporting row is behind, the cash is not.
+        // When an admin was faster (modifiedCount 0) they have written it already.
         try {
-            const wallet = await EscrowWallet.getWallet();
-            await wallet.refundFunds(
-                claimed,
-                claimed.amount,
-                `Automatic refund - unattachable guest order ${claimed.orderNumber}`
-            );
+            const wallet = modifiedCount && await EscrowWallet.getWallet();
+            if (wallet) {
+                await wallet.refundFunds(
+                    claimed,
+                    claimed.amount,
+                    `Automatic refund - unattachable guest order ${claimed.orderNumber}`
+                );
+            }
         } catch (err) {
             console.error(`[guest-refund] Escrow ledger unwind failed for order ${claimed.orderNumber}:`, err?.message);
         }
@@ -653,9 +659,13 @@ const backfillGuestBuyer = async (order) => {
         // same way — a hydrated Mongoose document drops unknown fields.
         const stored = await Order.collection.findOne(
             { _id: order._id },
-            { projection: { buyerId: 1, guestConsent: 1 } }
+            { projection: { buyerId: 1, guestConsent: 1, guestSettlement: 1 } }
         );
         if (stored?.buyerId) return; // another execution already attached a buyer
+
+        // Cashfree has been asked to send the money back. From then on nobody gets the
+        // order as well.
+        if (![undefined, 'auto_refund_pending'].includes(stored?.guestSettlement?.status)) return;
 
         const consent = stored?.guestConsent || {};
 
@@ -690,8 +700,18 @@ const backfillGuestBuyer = async (order) => {
         if (noBuyerReason) {
             // Conditional on buyerId still being null so this cannot overwrite an
             // attach that just won a concurrent race.
+            // And only once: a second webhook would otherwise queue the refund again while
+            // the first is being asked for, or after it failed and went to an admin. One
+            // that was queued and never sent (the server stopped) is taken up again.
             const flagged = await Order.updateOne(
-                { _id: order._id, buyerId: null },
+                {
+                    _id: order._id,
+                    buyerId: null,
+                    $or: [
+                        { 'guestSettlement.status': null },
+                        { 'guestSettlement.status': 'auto_refund_pending', 'guestSettlement.detectedAt': { $lt: new Date(now.getTime() - 60 * 1000) } }
+                    ]
+                },
                 {
                     $set: {
                         'guestSettlement.status': 'auto_refund_pending',

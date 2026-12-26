@@ -191,7 +191,12 @@ const OrderSchema = new mongoose.Schema({
     sellerRating: { type: Number, min: 1, max: 5 },
     sellerReview: String,
     isShareableOrder: { type: Boolean, default: false }, // Created via shareable payment link
-    guestSettlement: GuestSettlementSchema
+    guestSettlement: GuestSettlementSchema,
+    paymentReceivedAt: Date, // When the payment was confirmed. Missing on orders from before 26 Dec 2026.
+    settlingSince: Date, // Only while a payment that has arrived is being dealt with (paymentSettlement.utils.js).
+    // A payment that arrived for an order that could no longer be delivered, and went
+    // back (utils/paymentSettlement.utils.js). Same steps as above, other reasons.
+    autoRefund: GuestSettlementSchema
 }, { timestamps: true });
 
 OrderSchema.pre('save', function(next) {

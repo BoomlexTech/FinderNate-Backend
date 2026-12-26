@@ -1,12 +1,10 @@
 import {
     generateCashfreeOrderId,
     createCashfreeOrder,
-    getCashfreeOrderStatus,
-    getCashfreePayments,
     buildCashfreeCheckoutUrl,
 } from "../config/cashfree.config.js";
 import { requireCashfreeWebhookSignature } from "../utils/cashfreeWebhook.utils.js";
-import { assertTransactionBelongsToOrder } from "../utils/paymentVerification.utils.js";
+import { completeOrderFromVerify, completeOrderFromWebhook } from "../utils/paymentSettlement.utils.js";
 // Guest checkout is shared with the online-store checkout
 // (cashfree.payment.controller.js) — one implementation of account creation and
 // of the auto-refund, never two. See utils/guestCheckout.utils.js.
@@ -16,7 +14,6 @@ import {
     assertGuestEmailUnclaimed,
     recordGuestConsent,
     GUEST_CONSENT_SOURCE,
-    settleGuestOrder,
     describeGuestAccount,
 } from "../utils/guestCheckout.utils.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
@@ -30,7 +27,6 @@ import { ApiResponse } from "../utils/ApiResponse.js";
 import { sendDeletedTombstone } from "../utils/contentTombstone.utils.js";
 import Order from "../models/order.models.js";
 import PaymentLink from "../models/paymentLink.models.js";
-import EscrowWallet from "../models/escrowWallet.models.js";
 import Post from "../models/userPost.models.js";
 import { User } from "../models/user.models.js";
 import Chat from "../models/chat.models.js";
@@ -595,144 +591,15 @@ export const verifyPayment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "txnId (cashfreeOrderId) and orderId are required");
     }
 
-    const order = await Order.findById(orderId);
+    const order = await Order.findById(String(orderId));
     if (!order) {
         throw new ApiError(404, "Order not found");
     }
 
-    // --- IDEMPOTENCY GUARD: already verified (by this endpoint or webhook) ---
-    if (order.paymentStatus === 'held' || order.paymentStatus === 'released') {
-        // The payment is confirmed, so a guest order still missing its buyer
-        // gets one here — this call is what heals the case where the webhook
-        // marked the order paid but the account creation did not run or failed.
-        // No-op once buyerId is set.
-        //
-        // The escrow hold is already in place on this branch (the execution that
-        // banked the payment wrote it), so a refund can go straight out.
-        const settled = await settleGuestOrder(order);
-        // Read the account state back rather than relying on this call having
-        // been the one that created it: on the common webhook-races-verify
-        // ordering the account was created by the other execution, and the
-        // buyer still has to be told about it.
-        const guest = await describeGuestAccount(order);
-        // Re-read after an auto-refund: `order` was loaded before it ran.
-        const shown = settled.orphaned ? (await Order.findById(order._id)) || order : order;
-        return res.status(200).json(
-            new ApiResponse(200, {
-                order: {
-                    _id: shown._id,
-                    orderNumber: shown.orderNumber,
-                    orderStatus: shown.orderStatus,
-                    paymentStatus: toUserPaymentStatus(shown.paymentStatus),
-                    amount: shown.amount,
-                    productDetails: shown.productDetails
-                },
-                ...guest
-            }, "Payment already verified")
-        );
-    }
-
-    // --- Verify with Cashfree ---
-    let cfOrder;
-    try {
-        cfOrder = await getCashfreeOrderStatus(cashfreeOrderId);
-    } catch {
-        throw new ApiError(400, "Failed to fetch order status from Cashfree");
-    }
-
-    // --- Bind the transaction to THIS order before believing anything it says ---
-    //
-    // This route is public and the transaction id arrives in the request body,
-    // so without these two checks any anonymous caller could quote a real PAID
-    // transaction of their own (a genuine ₹1 purchase, reusable forever) against
-    // somebody else's pending order and settle it: the order flips to 'held',
-    // the escrow ledger is credited order.amount that no money backs, and the
-    // seller is told to ship. One cheap payment would settle orders of any value.
-    //
-    // assertTransactionBelongsToOrder throws before any state change. The legitimate
-    // path is unaffected: order.cashfreeOrderId is written at order creation and the
-    // Cashfree return URL carries that same id back as txnId, so they always agree.
-    assertTransactionBelongsToOrder(cfOrder, order);
-
-    if (cfOrder?.order_status !== 'PAID') {
-        order.paymentStatus = 'failed';
-        order.orderStatus = 'payment_pending';
-        await order.save();
-        throw new ApiError(400, `Payment not completed. Status: ${cfOrder?.order_status || 'unknown'}`);
-    }
-
-    let cfPaymentId = null;
-    try {
-        const payments = await getCashfreePayments(cashfreeOrderId);
-        const paid = payments?.find?.(p => p.payment_status === 'SUCCESS');
-        cfPaymentId = paid?.cf_payment_id?.toString() || null;
-    } catch { /* non-critical */ }
-
-    // --- Atomic guard: only one of verifyPayment / webhook wins ---
-    // cashfreeOrderId is deliberately NOT written here. It is set once at order
-    // creation and is the value we just validated against; rewriting it from a
-    // request body would let a caller re-aim the order (and the automated refund
-    // that reads this field) at a transaction of their choosing.
-    const updated = await Order.findOneAndUpdate(
-        { _id: order._id, paymentStatus: 'pending' },
-        {
-            cashfreePaymentId: cfPaymentId,
-            paymentStatus: 'held',
-            orderStatus: 'payment_received'
-        },
-        { new: true }
-    );
-
-    if (!updated) {
-        // Webhook already processed it — re-fetch and return. The webhook also
-        // wrote the escrow hold, so an auto-refund can run immediately.
-        const refreshed = await Order.findById(order._id);
-        const settled = await settleGuestOrder(refreshed);
-        const guest = await describeGuestAccount(refreshed);
-        // Re-read after an auto-refund: `refreshed` predates it.
-        const shown = settled.orphaned ? (await Order.findById(refreshed._id)) || refreshed : refreshed;
-        return res.status(200).json(
-            new ApiResponse(200, {
-                order: {
-                    _id: shown._id,
-                    orderNumber: shown.orderNumber,
-                    orderStatus: shown.orderStatus,
-                    paymentStatus: toUserPaymentStatus(shown.paymentStatus),
-                    amount: shown.amount,
-                    productDetails: shown.productDetails
-                },
-                ...guest
-            }, "Payment verified")
-        );
-    }
-
-    await PaymentLink.findByIdAndUpdate(
-        order.paymentLinkId,
-        { status: 'paid', paidAt: new Date() }
-    );
-
-    // Payment is CONFIRMED — create the guest's account now (never at order
-    // creation), attach it, send the "set your password" claim, and auto-refund
-    // the rare order that cannot be given a buyer.
-    //
-    // settleGuestOrder owns the ORDERING, which is not interchangeable: the
-    // back-fill runs BEFORE the escrow hold (the ledger row copies
-    // `order.buyerId` at write time, so holding first stamped every guest
-    // order's hold with buyerId:null), and the refund runs AFTER it (it unwinds
-    // the very entry the hold just made). The store checkout runs the identical
-    // sequence with its own escrow write — see guestCheckout.utils.js.
-    const settled = await settleGuestOrder(updated, async () => {
-        const escrowWallet = await EscrowWallet.getWallet();
-        await escrowWallet.holdFunds(updated, updated.amount, `Payment for order ${updated.orderNumber}`);
-    });
-
-    const guest = await describeGuestAccount(updated);
-
-    // An auto-refund just moved this order to refunded/refunded, so the
-    // in-memory snapshot taken before it is stale — report what the database
-    // says, or the page tells the buyer their payment succeeded while the money
-    // is on its way back.
-    const shown = settled.orphaned ? (await Order.findById(updated._id)) || updated : updated;
+    const shown = await completeOrderFromVerify(order, cashfreeOrderId);
+    // Also when the webhook was first: the buyer still has to be told about the
+    // account that was made for them.
+    const guest = await describeGuestAccount(shown);
 
     return res.status(200).json(
         new ApiResponse(200, {
@@ -760,54 +627,9 @@ export const chatCashfreeWebhook = asyncHandler(async (req, res) => {
     // Signature is mandatory — it is the only authentication this route has.
     if (!requireCashfreeWebhookSignature(req, res, '[Cashfree chat webhook]')) return;
 
-    const payload       = req.body;
-    const cfOrderId     = payload?.data?.order?.order_id;
-    const orderStatus   = payload?.data?.order?.order_status;
-    const cfPaymentId   = payload?.data?.payment?.cf_payment_id?.toString();
-    const paymentStatus = payload?.data?.payment?.payment_status;
-
-    if (orderStatus !== 'PAID' || paymentStatus !== 'SUCCESS' || !cfOrderId) {
-        return res.status(200).json({ status: 'ok' });
-    }
-
-    const order = await Order.findOne({ cashfreeOrderId: cfOrderId });
-    if (!order) {
-        return res.status(200).json({ status: 'ok' });
-    }
-
-    if (order.paymentStatus !== 'pending') {
-        // A repeat delivery of a webhook we have already banked. Still worth a
-        // pass at the guest back-fill: it is a no-op once buyerId is set, and it
-        // is the retry for a first delivery whose account creation failed.
-        // The hold is already written on this branch, so a refund can go out.
-        await settleGuestOrder(order);
-        return res.status(200).json({ status: 'ok' });
-    }
-
-    const updated = await Order.findOneAndUpdate(
-        { _id: order._id, paymentStatus: 'pending' },
-        {
-            cashfreePaymentId: cfPaymentId || null,
-            paymentStatus: 'held',           // escrow — store webhook uses 'paid'
-            orderStatus:   'payment_received'
-        },
-        { new: true }
-    );
-
-    if (updated) {
-        await PaymentLink.findByIdAndUpdate(
-            order.paymentLinkId,
-            { status: 'paid', paidAt: new Date() }
-        );
-        // Confirmed payment — this is the other place a shareable order becomes
-        // paid, and it may run before, after, or alongside verifyPayment. The
-        // pipeline is safe in every ordering (back-fill before the hold, refund
-        // after it — see settleGuestOrder).
-        await settleGuestOrder(updated, async () => {
-            const escrowWallet = await EscrowWallet.getWallet();
-            await escrowWallet.holdFunds(updated, updated.amount, `Payment for order ${updated.orderNumber}`);
-        });
-    }
+    const order = await completeOrderFromWebhook(req.body);
+    // The buyer may never come back to the page that would say so in the chat.
+    if (order) await announceCheckoutPaid(order);
 
     return res.status(200).json({ status: 'ok' });
 });
@@ -2413,6 +2235,97 @@ export const initiateCheckoutPayment = asyncHandler(async (req, res) => {
     );
 });
 
+// Says in the chat that a checkout has been paid: its card changes, both people get a
+// message, and the seller is told. The webhook and the verify call both come here, in
+// either order and more than once; the card changes only once, and whoever changes it
+// does the rest.
+const announceCheckoutPaid = async (order, checkoutMessageId = null) => {
+    try {
+        // settlingSince: it may still turn out that the money goes back.
+        if (!order.chatId || !order.paymentLinkId || order.settlingSince) return;
+        const link = await PaymentLink.findById(order.paymentLinkId).select('linkId').lean();
+        if (!link) return;
+
+        // Found by the order's own link and never by the id in the request alone, which
+        // could name a card in somebody else's chat. The seller may have sent the same
+        // link more than once: whoever changes the newest card speaks for all of them.
+        const cardOfOrder = { chatId: order.chatId, 'checkoutDetails.paymentLinkId': link.linkId };
+        const cards = await Message.find(cardOfOrder).select('_id').sort({ timestamp: -1, _id: -1 }).lean();
+        if (!cards.length) return;
+        const checkoutMessage = await Message.findOneAndUpdate(
+            { ...cardOfOrder, _id: cards[0]._id, 'checkoutDetails.checkoutStatus': { $ne: 'paid' } },
+            { $set: { 'checkoutDetails.checkoutStatus': 'paid' } },
+            { new: true }
+        );
+        if (!checkoutMessage) return;
+        await Message.updateMany(cardOfOrder, { $set: { 'checkoutDetails.checkoutStatus': 'paid' } });
+        // The card that was paid from, when the buyer's own call says which one it was.
+        const paidCardId = cards.find((card) => String(card._id) === String(checkoutMessageId))?._id || checkoutMessage._id;
+
+        const confirmationText = `✅ Payment Confirmed!\n\nOrder: #${order.orderNumber}\nAmount: ₹${order.amount.toLocaleString('en-IN')}\nProduct: ${checkoutMessage.checkoutDetails.productName}\n\n. Seller will be notified to ship your order.`;
+
+        const chat = await Chat.findById(checkoutMessage.chatId);
+        const recipients = (chat?.participants || []).filter((p) => p.toString() !== order.buyerId.toString());
+
+        const confirmMsg = await Message.create({
+            chatId: checkoutMessage.chatId,
+            sender: order.buyerId,
+            message: confirmationText,
+            messageType: 'text',
+            timestamp: new Date(),
+            readBy: [order.buyerId],
+            deliveryStatus: recipients.map(recipientId => ({
+                userId: recipientId,
+                status: 'sent',
+                deliveredAt: null,
+                seenAt: null
+            }))
+        });
+
+        if (chat) {
+            chat.lastMessageAt = new Date();
+            chat.lastMessage = {
+                sender: order.buyerId,
+                message: `✅ Payment confirmed for #${order.orderNumber}`,
+                timestamp: new Date()
+            };
+            chat.lastMessageId = confirmMsg._id;
+            await chat.save();
+        }
+
+        // Emit socket events
+        const fullConfirm = await Message.findById(confirmMsg._id)
+            .populate('sender', 'username fullName profileImageUrl')
+            .lean();
+        if (fullConfirm) {
+            safeEmitToChat(checkoutMessage.chatId.toString(), 'new_message', {
+                chatId: checkoutMessage.chatId,
+                message: fullConfirm
+            });
+        }
+
+        safeEmitToUser(order.sellerId.toString(), 'checkout_paid', {
+            chatId: checkoutMessage.chatId,
+            messageId: paidCardId,
+            orderId: order._id,
+            orderNumber: order.orderNumber,
+            amount: order.amount
+        });
+
+        safeEmitToUser(order.buyerId.toString(), 'checkout_status_updated', {
+            chatId: checkoutMessage.chatId,
+            messageId: paidCardId,
+            checkoutStatus: 'paid',
+            orderId: order._id,
+            orderNumber: order.orderNumber
+        });
+    } catch (error) {
+        // The order is paid and complete. That the chat does not say so yet must not
+        // turn the answer into "payment failed".
+        console.error(`[payments] Could not say in the chat that order ${order.orderNumber} is paid:`, error?.message);
+    }
+};
+
 // Verify checkout payment & update message status
 export const verifyCheckoutPayment = asyncHandler(async (req, res) => {
     const { txnId, cashfreeOrderId: cfIdBody, orderId, checkoutMessageId } = req.body;
@@ -2422,7 +2335,7 @@ export const verifyCheckoutPayment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "txnId (cashfreeOrderId) and orderId are required");
     }
 
-    const order = await Order.findById(orderId);
+    const order = await Order.findById(String(orderId));
     if (!order) {
         throw new ApiError(404, "Order not found");
     }
@@ -2435,171 +2348,9 @@ export const verifyCheckoutPayment = asyncHandler(async (req, res) => {
         throw new ApiError(403, "This order does not belong to you");
     }
 
-    if (order.paymentStatus === 'held' || order.paymentStatus === 'released') {
-        return res.status(200).json(
-            new ApiResponse(200, {
-                order: {
-                    _id: order._id,
-                    orderNumber: order.orderNumber,
-                    orderStatus: order.orderStatus,
-                    paymentStatus: toUserPaymentStatus(order.paymentStatus),
-                    amount: order.amount,
-                    productDetails: order.productDetails
-                },
-                checkoutStatus: 'paid',
-                message: "Payment already verified!"
-            }, "Payment already verified")
-        );
-    }
-
-    let cfOrder;
-    try {
-        cfOrder = await getCashfreeOrderStatus(cashfreeOrderId);
-    } catch {
-        throw new ApiError(400, "Failed to fetch order status from Cashfree");
-    }
-
-    // Third settlement path — same binding as /payments/verify and /payments/store/verify.
-    // The transaction id arrives in the request body, so without this a caller could
-    // quote one genuine cheap PAID transaction of their own against an expensive
-    // pending order: it would flip to 'held' and escrow would be credited the full
-    // order amount with no money behind it.
-    assertTransactionBelongsToOrder(cfOrder, order);
-
-    if (cfOrder?.order_status !== 'PAID') {
-        order.paymentStatus = 'failed';
-        order.orderStatus = 'payment_pending';
-        await order.save();
-        throw new ApiError(400, `Payment not completed. Status: ${cfOrder?.order_status || 'unknown'}`);
-    }
-
-    let cfPaymentId = null;
-    try {
-        const payments = await getCashfreePayments(cashfreeOrderId);
-        const paid = payments?.find?.(p => p.payment_status === 'SUCCESS');
-        cfPaymentId = paid?.cf_payment_id?.toString() || null;
-    } catch { /* non-critical */ }
-
-    // Atomic guard: only one of verifyCheckoutPayment / webhook wins.
-    // cashfreeOrderId is deliberately NOT written here — it is set at order creation
-    // and is the value just validated against. Rewriting it from a request body would
-    // re-aim this order, and the refund paths that read that field, at a transaction
-    // of the caller's choosing.
-    const activeOrder = await Order.findOneAndUpdate(
-        { _id: order._id, paymentStatus: 'pending' },
-        {
-            cashfreePaymentId: cfPaymentId,
-            paymentStatus: 'held',
-            orderStatus: 'payment_received'
-        },
-        { new: true }
-    );
-
-    if (!activeOrder) {
-        // Webhook already processed — re-fetch and return
-        const refreshed = await Order.findById(order._id);
-        return res.status(200).json(
-            new ApiResponse(200, {
-                order: {
-                    _id: refreshed._id,
-                    orderNumber: refreshed.orderNumber,
-                    orderStatus: refreshed.orderStatus,
-                    paymentStatus: toUserPaymentStatus(refreshed.paymentStatus),
-                    amount: refreshed.amount,
-                    productDetails: refreshed.productDetails
-                },
-                checkoutStatus: 'paid',
-                message: "Payment already verified!"
-            }, "Payment already verified")
-        );
-    }
-
-    await PaymentLink.findByIdAndUpdate(
-        activeOrder.paymentLinkId,
-        { status: 'paid', paidAt: new Date() }
-    );
-    const escrowWallet = await EscrowWallet.getWallet();
-    await escrowWallet.holdFunds(activeOrder, activeOrder.amount, `Payment for order ${activeOrder.orderNumber}`);
-
-    let populatedConfirm;
-    if (checkoutMessageId) {
-        const checkoutMessage = await Message.findById(checkoutMessageId);
-        if (checkoutMessage && checkoutMessage.checkoutDetails) {
-            checkoutMessage.checkoutDetails.checkoutStatus = 'paid';
-            await checkoutMessage.save();
-
-            const confirmationText = `✅ Payment Confirmed!\n\nOrder: #${activeOrder.orderNumber}\nAmount: ₹${activeOrder.amount.toLocaleString('en-IN')}\nProduct: ${checkoutMessage.checkoutDetails.productName}\n\n. Seller will be notified to ship your order.`;
-
-            const recipients = [];
-            const chat = await Chat.findById(checkoutMessage.chatId);
-            if (chat) {
-                chat.participants.forEach(p => {
-                    if (p.toString() !== activeOrder.buyerId.toString()) recipients.push(p);
-                });
-            }
-
-            const confirmMsg = await Message.create({
-                chatId: checkoutMessage.chatId,
-                sender: activeOrder.buyerId,
-                message: confirmationText,
-                messageType: 'text',
-                timestamp: new Date(),
-                readBy: [activeOrder.buyerId],
-                deliveryStatus: recipients.map(recipientId => ({
-                    userId: recipientId,
-                    status: 'sent',
-                    deliveredAt: null,
-                    seenAt: null
-                }))
-            });
-
-            if (chat) {
-                chat.lastMessageAt = new Date();
-                chat.lastMessage = {
-                    sender: activeOrder.buyerId,
-                    message: `✅ Payment confirmed for #${activeOrder.orderNumber}`,
-                    timestamp: new Date()
-                };
-                chat.lastMessageId = confirmMsg._id;
-                await chat.save();
-            }
-
-            populatedConfirm = { _id: confirmMsg._id, chatId: confirmMsg.chatId };
-        }
-    }
-
-    // Emit socket events
-    if (checkoutMessageId && populatedConfirm) {
-        const checkoutMessage = await Message.findById(checkoutMessageId);
-        if (checkoutMessage) {
-            const fullConfirm = await Message.findById(populatedConfirm._id)
-                .populate('sender', 'username fullName profileImageUrl')
-                .lean();
-
-            if (fullConfirm) {
-                safeEmitToChat(checkoutMessage.chatId.toString(), 'new_message', {
-                    chatId: checkoutMessage.chatId,
-                    message: fullConfirm
-                });
-            }
-
-            safeEmitToUser(activeOrder.sellerId.toString(), 'checkout_paid', {
-                chatId: checkoutMessage.chatId,
-                messageId: checkoutMessageId,
-                orderId: activeOrder._id,
-                orderNumber: activeOrder.orderNumber,
-                amount: activeOrder.amount
-            });
-
-            safeEmitToUser(activeOrder.buyerId.toString(), 'checkout_status_updated', {
-                chatId: checkoutMessage.chatId,
-                messageId: checkoutMessageId,
-                checkoutStatus: 'paid',
-                orderId: activeOrder._id,
-                orderNumber: activeOrder.orderNumber
-            });
-        }
-    }
+    const activeOrder = await completeOrderFromVerify(order, cashfreeOrderId);
+    // Also when the webhook was first: it may not have got as far as the chat.
+    await announceCheckoutPaid(activeOrder, checkoutMessageId);
 
     return res.status(200).json(
         new ApiResponse(200, {

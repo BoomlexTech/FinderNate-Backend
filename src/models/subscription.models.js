@@ -44,6 +44,8 @@ const SubscriptionSchema = new mongoose.Schema({
      * an old cashfreeOrderId for a free month, alternating old receipts
      * indefinitely. The replay guard has to look at the full history.
      */
+    // When the plan was last paid for. startDate stays the same when a plan is renewed.
+    lastPaidAt: Date,
     redeemedPaymentIds: {
         type: [String],
         default: [],
@@ -239,6 +241,7 @@ SubscriptionSchema.pre('save', function (next) {
     if (!Array.isArray(this.redeemedPaymentIds)) this.redeemedPaymentIds = [];
 
     if (this.isModified('paymentId') && this.paymentId) {
+        this.lastPaidAt = new Date();
         const id = String(this.paymentId);
         if (!this.redeemedPaymentIds.includes(id)) {
             this.redeemedPaymentIds.push(id);

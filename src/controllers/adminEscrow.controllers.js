@@ -9,6 +9,7 @@ import {
     generateCashfreeRefundId,
     getCashfreeOrderStatus,
     getCashfreeRefund,
+    getCashfreeRefunds,
     createCashfreeRefund,
 } from "../config/cashfree.config.js";
 
@@ -275,6 +276,10 @@ export const resolveDispute = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Payment is not in held status - cannot resolve");
     }
 
+    if (owedBackField(order)) {
+        throw new ApiError(409, "This payment has to go back to the buyer in full. Use Refund on the order instead.");
+    }
+
     if (action !== 'refund_buyer' && action !== 'release_seller') {
         throw new ApiError(400, "Invalid action. Use: refund_buyer or release_seller");
     }
@@ -463,6 +468,12 @@ export const resolveDispute = asyncHandler(async (req, res) => {
 // unreleasable and unrefundable through the admin panel because of it.
 const RELEASABLE_PAYMENT_STATUSES = ['held', 'paid'];
 
+// A payment that has to go back to the buyer in full, because nothing will be delivered
+// for it: it came too late or twice (autoRefund, utils/paymentSettlement.utils.js), or the
+// guest order could not be given a buyer (guestSettlement). It is only seen here when the
+// automatic refund did not go through.
+const owedBackField = (order) => ['autoRefund', 'guestSettlement'].find((field) => order[field]?.status);
+
 // Manual release payment (Admin only)
 export const manualReleasePayment = asyncHandler(async (req, res) => {
     const { orderId } = req.params;
@@ -477,6 +488,10 @@ export const manualReleasePayment = asyncHandler(async (req, res) => {
 
     if (!RELEASABLE_PAYMENT_STATUSES.includes(order.paymentStatus)) {
         throw new ApiError(400, "Payment is not in held status");
+    }
+
+    if (owedBackField(order)) {
+        throw new ApiError(409, "This payment has to go back to the buyer, so it cannot be released to the seller. Refund it instead.");
     }
 
     // Get seller's bank details including QR code
@@ -507,7 +522,12 @@ export const manualReleasePayment = asyncHandler(async (req, res) => {
     try {
         await session.withTransaction(async () => {
             const claimed = await Order.findOneAndUpdate(
-                { _id: order._id, paymentStatus: { $in: RELEASABLE_PAYMENT_STATUSES } },
+                {
+                    _id: order._id,
+                    paymentStatus: { $in: RELEASABLE_PAYMENT_STATUSES },
+                    'autoRefund.status': null,
+                    'guestSettlement.status': null
+                },
                 {
                     $set: {
                         paymentStatus: 'released',
@@ -573,13 +593,17 @@ export const manualRefundPayment = asyncHandler(async (req, res) => {
         throw new ApiError(400, "No Cashfree order ID on this order - cannot initiate refund");
     }
 
-    const feeBreakdown = await calculateFeeBreakdown(order);
+    // No fees and no shipping are kept from a buyer who gets nothing.
+    const owedBack = owedBackField(order);
+    const feeBreakdown = owedBack
+        ? { buyerRefund: order.amount, finerateEarnings: 0, sellerSettlement: 0 }
+        : await calculateFeeBreakdown(order);
 
     if (feeBreakdown.buyerRefund < 2) {
         throw new ApiError(400, `Invalid refund value for the order: calculated refund ₹${feeBreakdown.buyerRefund} is below the minimum allowed (₹2)`);
     }
 
-    const refundId = order.refundId || generateCashfreeRefundId();
+    let refundId = order.refundId || generateCashfreeRefundId();
 
     // ── 1. Verify Cashfree order is PAID ──────────────────────────────────────
     let cashfreeOrder;
@@ -605,8 +629,30 @@ export const manualRefundPayment = asyncHandler(async (req, res) => {
         }
     }
 
+    // The automatic refund may have gone through although its answer never came, or
+    // somebody made one in Cashfree's own dashboard. Then only our side is left to do.
+    let alreadySent = false;
+    if (owedBack) {
+        let refunds;
+        try {
+            refunds = await getCashfreeRefunds(order.cashfreeOrderId);
+        } catch (err) {
+            throw new ApiError(502, `Failed to fetch the refunds of this order from Cashfree: ${err.message}`);
+        }
+        const sent = (refunds || []).find((refund) =>
+            !['CANCELLED', 'FAILED'].includes(refund?.refund_status) && Number(refund?.refund_amount) >= order.amount);
+        if (sent) {
+            alreadySent = true;
+            refundId = sent.refund_id;
+            refundStatus = sent.refund_status;
+        } else if ((refunds || []).some((refund) => refund?.refund_id === refundId)) {
+            // That one was cancelled or failed. A new refund needs an id of its own.
+            refundId = generateCashfreeRefundId();
+        }
+    }
+
     // ── 3. Create refund on Cashfree if not already SUCCESS ───────────────────
-    if (refundStatus !== 'SUCCESS') {
+    if (refundStatus !== 'SUCCESS' && !alreadySent) {
         let cfRefund;
          
         try {
@@ -623,7 +669,7 @@ export const manualRefundPayment = asyncHandler(async (req, res) => {
         refundStatus = cfRefund.refund_status;
     }
 
-    if (refundStatus !== 'SUCCESS' && refundStatus !== 'PENDING') {
+    if (refundStatus !== 'SUCCESS' && refundStatus !== 'PENDING' && !alreadySent) {
         throw new ApiError(502, `Cashfree refund in unexpected state: ${refundStatus}`);
     }
 
@@ -641,7 +687,8 @@ export const manualRefundPayment = asyncHandler(async (req, res) => {
                         paymentStatus: 'refunded',
                         orderStatus: 'refunded',
                         platformFee: feeBreakdown.finerateEarnings,
-                        sellerAmount: feeBreakdown.sellerSettlement
+                        sellerAmount: feeBreakdown.sellerSettlement,
+                        ...(owedBack && { [`${owedBack}.status`]: 'auto_refunded', [`${owedBack}.refundId`]: refundId, [`${owedBack}.refundedAt`]: new Date() })
                     }
                 },
                 { new: true, session }
