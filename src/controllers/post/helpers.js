@@ -203,3 +203,19 @@ export const invalidatePostCaches = async (postId, userId) => {
         console.error('Cache invalidation error:', error);
     }
 };
+
+/**
+ * The settings a new post is stored with. Clients send the author's choice as `privacy`,
+ * as `visibility`, or as both, and only `privacy` hides a post. The website used to send
+ * visibility "private" with privacy "public", which published private posts. So when
+ * either says private, the post is private. Without a choice the account's own privacy counts.
+ */
+export const postSettingsOf = (settings, user) => {
+    const sent = settings && typeof settings === 'object' ? settings : {};
+    const chosen = [sent.privacy, sent.visibility].includes('private') ? 'private' : sent.privacy;
+    return {
+        ...sent,
+        privacy: chosen || user?.privacy || 'public',
+        isPrivacyTouched: Boolean(chosen),
+    };
+};

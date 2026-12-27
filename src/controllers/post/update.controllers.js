@@ -245,6 +245,7 @@ export const editPost = asyncHandler(async (req, res) => {
 
     if (privacy && ['public', 'private'].includes(privacy)) {
         updateData["settings.privacy"] = privacy;
+        updateData["settings.visibility"] = privacy;
         updateData["settings.isPrivacyTouched"] = true;
     }
 
@@ -302,6 +303,7 @@ export const togglePostPrivacy = asyncHandler(async (req, res) => {
         {
             $set: {
                 "settings.privacy": privacy,
+                "settings.visibility": privacy,
                 "settings.isPrivacyTouched": true,
                 updatedAt: new Date()
             }

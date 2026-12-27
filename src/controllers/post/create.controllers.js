@@ -14,6 +14,7 @@ import {
     resolveLocationCoordinates,
     uploadPostMedia,
     invalidatePostCaches,
+    postSettingsOf,
 } from "./helpers.js";
 import { buildPostExtras } from "./extras.js";
 import { mediaFromDraft } from "../draft.controllers.js";
@@ -55,11 +56,7 @@ export const createNormalPost = asyncHandler(async (req, res) => {
         customization: {
             normal: { mood, activity, location: resolvedLocation, tags: parsedTags || [] },
         },
-        settings: {
-            ...parsedSettings,
-            privacy: parsedSettings?.privacy || req.user?.privacy || 'public',
-            isPrivacyTouched: parsedSettings?.privacy ? true : false
-        },
+        settings: postSettingsOf(parsedSettings, req.user),
         scheduledAt,
         publishedAt,
         status: status || (scheduledAt ? "scheduled" : "published"),
@@ -113,11 +110,7 @@ export const createTweetPost = asyncHandler(async (req, res) => {
         customization: {
             normal: { location: resolvedLocation, tags: parsedTags || [] },
         },
-        settings: {
-            ...parsedSettings,
-            privacy: parsedSettings?.privacy || req.user?.privacy || 'public',
-            isPrivacyTouched: parsedSettings?.privacy ? true : false
-        },
+        settings: postSettingsOf(parsedSettings, req.user),
         scheduledAt,
         publishedAt,
         status: status || (scheduledAt ? "scheduled" : "published"),
@@ -186,11 +179,7 @@ export const createProductPost = asyncHandler(async (req, res) => {
         // parsedSettings raw left privacy at the schema default 'public', so a
         // commercial post ignored BOTH the per-post choice and the account's own
         // privacy setting — a fully private account published public products.
-        settings: {
-            ...parsedSettings,
-            privacy: parsedSettings?.privacy || req.user?.privacy || 'public',
-            isPrivacyTouched: parsedSettings?.privacy ? true : false
-        },
+        settings: postSettingsOf(parsedSettings, req.user),
         scheduledAt, publishedAt,
         status: status || (scheduledAt ? "scheduled" : "published"),
         isPromoted: false, isFeatured: false, isReported: false, reportCount: 0,
@@ -253,11 +242,7 @@ export const createServicePost = asyncHandler(async (req, res) => {
         // parsedSettings raw left privacy at the schema default 'public', so a
         // commercial post ignored BOTH the per-post choice and the account's own
         // privacy setting — a fully private account published public products.
-        settings: {
-            ...parsedSettings,
-            privacy: parsedSettings?.privacy || req.user?.privacy || 'public',
-            isPrivacyTouched: parsedSettings?.privacy ? true : false
-        },
+        settings: postSettingsOf(parsedSettings, req.user),
         scheduledAt, publishedAt,
         status: status || (scheduledAt ? "scheduled" : "published"),
         isPromoted: false, isFeatured: false, isReported: false, reportCount: 0,
@@ -321,11 +306,7 @@ export const createBusinessPost = asyncHandler(async (req, res) => {
         // parsedSettings raw left privacy at the schema default 'public', so a
         // commercial post ignored BOTH the per-post choice and the account's own
         // privacy setting — a fully private account published public products.
-        settings: {
-            ...parsedSettings,
-            privacy: parsedSettings?.privacy || req.user?.privacy || 'public',
-            isPrivacyTouched: parsedSettings?.privacy ? true : false
-        },
+        settings: postSettingsOf(parsedSettings, req.user),
         scheduledAt, publishedAt,
         status: status || (scheduledAt ? "scheduled" : "published"),
         isPromoted: false, isFeatured: false, isReported: false, reportCount: 0,
@@ -485,11 +466,7 @@ export const createBatchPosts = asyncHandler(async (req, res) => {
             if (p.contentType === "service") customization.service = p.validatedDetails;
             if (p.contentType === "business") customization.business = p.validatedDetails;
 
-            const postSettings = p.contentType === "normal" ? {
-                ...p.parsedSettings,
-                privacy: p.parsedSettings?.privacy || req.user?.privacy || 'public',
-                isPrivacyTouched: p.parsedSettings?.privacy ? true : false
-            } : (p.parsedSettings || {});
+            const postSettings = postSettingsOf(p.parsedSettings, req.user);
 
             const [created] = await Post.create([{
                 userId,
